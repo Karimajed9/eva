@@ -5,7 +5,7 @@ import type { SpeechView } from "../speech/useSpeech";
 import { AudioDeviceSettings, MicLevelMeter } from "../speech/AudioDeviceSettings";
 import type { AudioDeviceView } from "../speech/useAudioDevices";
 import type { VoiceView } from "../speech/useVoice";
-import { ttsVoices, type TtsVoiceId } from "../../../shared/tts-preferences";
+import { ttsVoices, type PlaybackMode, type TtsVoiceId } from "../../../shared/tts-preferences";
 import type { SpeechLanguage } from "../../../shared/speech-preferences";
 import { HudPanel } from "./HudPanel";
 
@@ -39,7 +39,7 @@ export function ConversationPanel({ conversation, speech, voice, devices }: Conv
     || conversation.phase === "disconnected"
     || models.length === 0
     || cloudBlocked;
-  const micDisabled = conversation.phase === "loading" || conversation.phase === "generating";
+  const micDisabled = conversation.phase === "loading";
   const location = conversation.provider === "openai" ? "Cloud" : "Local";
   const modelLabel = models.find((item) => item.id === conversation.model)?.label ?? "No model";
   const languageLabel = speechLanguageLabel(speech.language);
@@ -157,7 +157,7 @@ export function ConversationPanel({ conversation, speech, voice, devices }: Conv
           <Fold title="Audio" summary={audioSummary(devices)}>
             <AudioDeviceSettings devices={devices} voice={voice} microphoneLevel={speech.phase === "recording" ? speech.level : 0} />
           </Fold>
-          <Fold title="Voice" summary={voice.autoPlay ? `${voiceLabel} · automatic` : voiceLabel}>
+          <Fold title="Voice" summary={voiceSummary(voiceLabel, voice.playback)}>
             <VoiceSettings voice={voice} />
           </Fold>
         </div>
@@ -300,6 +300,16 @@ function audioSummary(devices: AudioDeviceView): string {
     ? "System default"
     : devices.outputs.find((device) => device.deviceId === devices.outputDeviceId)?.label.trim().slice(0, 32) || "Speaker";
   return `${input} · ${output}`;
+}
+
+function voiceSummary(voiceLabel: string, playback: PlaybackMode): string {
+  if (playback === "complete") {
+    return `${voiceLabel} · after reply`;
+  }
+  if (playback === "streaming") {
+    return `${voiceLabel} · while generating`;
+  }
+  return voiceLabel;
 }
 
 function speechLanguageLabel(language: SpeechLanguage): string {
@@ -455,13 +465,17 @@ function VoiceSettings({ voice }: { voice: VoiceView }) {
           onChange={(event) => voice.setSpeed(Number(event.target.value))}
         />
       </label>
-      <label className="choice">
-        <input
-          type="checkbox"
-          checked={voice.autoPlay}
-          onChange={(event) => voice.setAutoPlay(event.target.checked)}
-        />
-        Speak completed replies
+      <label>
+        Playback
+        <select
+          aria-label="Playback"
+          value={voice.playback}
+          onChange={(event) => voice.setPlayback(event.target.value as PlaybackMode)}
+        >
+          <option value="off">Off</option>
+          <option value="complete">Speak completed replies</option>
+          <option value="streaming">Speak while generating</option>
+        </select>
       </label>
       <button type="button" disabled={voice.phase === "preparing" || voice.phase === "speaking"} onClick={voice.preview}>Preview voice</button>
       {voice.phase === "idle" ? null : (

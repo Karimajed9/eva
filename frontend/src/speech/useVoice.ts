@@ -6,6 +6,7 @@ import {
   defaultTtsPreferences,
   TTS_PREVIEW,
   ttsVoice,
+  type PlaybackMode,
   type TtsPreferences,
   type TtsVoiceId,
 } from "../../../shared/tts-preferences";
@@ -14,6 +15,7 @@ import type { ConversationMessage } from "../../../shared/contract";
 import { bindPlaybackActions } from "./audio-device-actions";
 import { audioRouteReady, playbackAllowed, whenAudioRouteReady } from "./audio-route";
 import { createSpeechPlayer, type SpeechPlayer } from "./playback";
+import { SpeechPipeline } from "./speech-pipeline";
 
 export type VoicePhase = "idle" | "preparing" | "speaking" | "error";
 
@@ -25,12 +27,12 @@ export interface VoiceView {
   voice: TtsVoiceId;
   speed: number;
   volume: number;
-  autoPlay: boolean;
+  playback: PlaybackMode;
   activeIndex: number | null;
   setVoice: (voice: TtsVoiceId) => void;
   setSpeed: (speed: number) => void;
   setVolume: (volume: number) => void;
-  setAutoPlay: (enabled: boolean) => void;
+  setPlayback: (playback: PlaybackMode) => void;
   speak: (text: string, index: number | null) => void;
   preview: () => void;
   stop: () => void;
@@ -57,6 +59,9 @@ export function useVoice(
   const preferencesRef = useRef(preferences);
   const phaseRef = useRef(phase);
   const player = useRef<SpeechPlayer | null>(null);
+  const stream = useRef<SpeechPipeline | null>(null);
+  const fed = useRef("");
+  const suppressed = useRef(false);
   phaseRef.current = phase;
   const wasGenerating = useRef(false);
   const speakRef = useRef<(text: string, index: number | null) => void>(() => {});
@@ -90,17 +95,11 @@ export function useVoice(
   useEffect(() => bindPlaybackActions({
     speaking: () => phaseRef.current === "preparing" || phaseRef.current === "speaking",
     stopPlayback: (notice) => {
-      const busy = phaseRef.current === "preparing" || phaseRef.current === "speaking";
+      const busy = phaseRef.current === "preparing" || phaseRef.current === "speaking" || stream.current !== null;
       if (!busy) {
         return;
       }
-      generation.current += 1;
-      player.current?.stop();
-      setLevel(0);
-      setActiveIndex(null);
-      setPhase("idle");
-      setNotice(notice);
-      void window.eva?.cancelTts();
+      halt(notice);
     },
     applySink: (sinkId) => audioPlayer().setSink(sinkId),
   }), []);
@@ -133,14 +132,21 @@ export function useVoice(
     }
   }
 
-  function stop(): void {
+  function halt(notice: string): void {
     generation.current += 1;
+    suppressed.current = true;
+    stream.current?.stop();
+    stream.current = null;
     audioPlayer().stop();
     setLevel(0);
     setActiveIndex(null);
     setPhase("idle");
-    setNotice("Speech stopped.");
+    setNotice(notice);
     void window.eva?.cancelTts();
+  }
+
+  function stop(): void {
+    halt("Speech stopped.");
   }
 
   function speak(text: string, index: number | null): void {
@@ -157,6 +163,9 @@ export function useVoice(
     }
     const epoch = generation.current + 1;
     generation.current = epoch;
+    suppressed.current = true;
+    stream.current?.stop();
+    stream.current = null;
     audioPlayer().stop();
     void window.eva?.cancelTts();
     setLevel(0);
@@ -246,25 +255,128 @@ export function useVoice(
     }
   }
 
+  function feedAssistant(pipeline: SpeechPipeline): void {
+    const last = conversation.messages.at(-1);
+    if (!last || last.role !== "assistant" || !last.text.startsWith(fed.current)) {
+      return;
+    }
+    const delta = last.text.slice(fed.current.length);
+    if (delta.length === 0) {
+      return;
+    }
+    fed.current = last.text;
+    pipeline.push(delta);
+  }
+
+  function openStream(epoch: number): SpeechPipeline {
+    const disconnected = "The selected speaker is disconnected. Choose a device or system default before EVA speaks.";
+    return new SpeechPipeline({
+      now: () => performance.now(),
+      origin: performance.now(),
+      live: () => generation.current === epoch && !suppressed.current,
+      async synthesize(text) {
+        const settled = await whenAudioRouteReady();
+        if (generation.current !== epoch || suppressed.current) {
+          return { ok: false, code: "cancelled", detail: "Speech stopped." };
+        }
+        if (!settled) {
+          return { ok: false, code: "unavailable", detail: "Audio devices could not be listed." };
+        }
+        if (!playbackAllowed()) {
+          return { ok: false, code: "unavailable", detail: disconnected };
+        }
+        const api = window.eva;
+        if (!api || coreState !== "up") {
+          return { ok: false, code: "unavailable", detail: "The local core is not running." };
+        }
+        return request(api, text, preferencesRef.current);
+      },
+      async play(audio, onStart) {
+        if (generation.current !== epoch || suppressed.current) {
+          return;
+        }
+        if (!playbackAllowed()) {
+          throw new Error(disconnected);
+        }
+        const last = conversation.messages.length - 1;
+        setActiveIndex(last >= 0 ? last : null);
+        await audioPlayer().play(audio, preferencesRef.current.volume, setLevel, onStart);
+      },
+      stopPlayback: () => player.current?.stop(),
+      cancelSynthesis: () => {
+        void window.eva?.cancelTts();
+      },
+      onPhase: (phase, notice) => {
+        if (generation.current !== epoch || suppressed.current) {
+          return;
+        }
+        setPhase(phase);
+        setNotice(notice);
+        if (phase === "idle" || phase === "error") {
+          setLevel(0);
+          setActiveIndex(null);
+        }
+      },
+      onTimings: (title) => {
+        if (generation.current === epoch) {
+          setTimingTitle(title);
+        }
+      },
+    });
+  }
+
   useEffect(() => {
-    if (conversation.phase === "generating" && !wasGenerating.current) {
+    const generating = conversation.phase === "generating";
+    const began = generating && !wasGenerating.current;
+    if (began) {
       generation.current += 1;
+      stream.current?.stop();
+      stream.current = null;
       player.current?.stop();
       setLevel(0);
       setActiveIndex(null);
-      setPhase("idle");
       void window.eva?.cancelTts();
+      suppressed.current = false;
+      fed.current = "";
+      if (preferencesRef.current.playback === "streaming") {
+        stream.current = openStream(generation.current);
+        setPhase("preparing");
+        setNotice("Preparing speech on this machine.");
+        setTimingTitle("");
+      } else {
+        setPhase("idle");
+      }
     }
-    const finished = wasGenerating.current && conversation.phase === "idle";
-    wasGenerating.current = conversation.phase === "generating";
-    if (!finished || !preferencesRef.current.autoPlay) {
+    const playback = preferencesRef.current.playback;
+    const active = stream.current;
+    if (generating && playback === "streaming" && active && !suppressed.current) {
+      feedAssistant(active);
+    }
+    const ended = wasGenerating.current && !generating;
+    wasGenerating.current = generating;
+    if (!ended) {
       return;
     }
     const last = conversation.messages.at(-1);
-    if (!last || last.role !== "assistant" || last.status !== "complete" || last.text.trim().length === 0) {
+    const spokenReply = last?.role === "assistant" && last.status === "complete" && last.text.trim().length > 0;
+    if (playback === "streaming" && active && !suppressed.current && spokenReply && conversation.phase === "idle") {
+      feedAssistant(active);
+      active.finish();
       return;
     }
-    speakRef.current(last.text, conversation.messages.length - 1);
+    if (playback === "streaming") {
+      active?.stop();
+      setLevel(0);
+      setActiveIndex(null);
+      if (phaseRef.current !== "idle") {
+        setPhase("idle");
+        setNotice("Speech stopped.");
+      }
+      return;
+    }
+    if (playback === "complete" && spokenReply && conversation.phase === "idle") {
+      speakRef.current(last.text, conversation.messages.length - 1);
+    }
   }, [conversation.phase, conversation.messages]);
 
   const previousCount = useRef(conversation.messages.length);
@@ -273,10 +385,16 @@ export function useVoice(
     previousCount.current = conversation.messages.length;
     if (previous > 0 && conversation.messages.length === 0) {
       generation.current += 1;
+      suppressed.current = true;
+      stream.current?.stop();
+      stream.current = null;
       player.current?.stop();
       setLevel(0);
       setActiveIndex(null);
-      setPhase("idle");
+      if (phaseRef.current !== "idle") {
+        setPhase("idle");
+        setNotice("Speech stopped.");
+      }
       void window.eva?.cancelTts();
     }
   }, [conversation.messages.length]);
@@ -289,7 +407,7 @@ export function useVoice(
     voice: preferences.voice,
     speed: preferences.speed,
     volume: preferences.volume,
-    autoPlay: preferences.autoPlay,
+    playback: preferences.playback,
     activeIndex,
     setVoice: (voice) => {
       if (ttsVoice(voice)) {
@@ -303,8 +421,13 @@ export function useVoice(
       audioPlayer().setVolume(volume);
       void save({ ...preferencesRef.current, volume });
     },
-    setAutoPlay: (autoPlay) => {
-      void save({ ...preferencesRef.current, autoPlay });
+    setPlayback: (playback) => {
+      if (playback !== "streaming" && stream.current) {
+        suppressed.current = true;
+        stream.current.stop();
+        stream.current = null;
+      }
+      void save({ ...preferencesRef.current, playback });
     },
     speak,
     preview: () => speak(TTS_PREVIEW, null),

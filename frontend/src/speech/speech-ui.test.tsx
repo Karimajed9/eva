@@ -106,7 +106,7 @@ function install(options: {
       cancelled.speech += 1;
     },
     getTtsStatus: async () => ({ engine: "kokoro" as const, available: false, detail: "Kokoro is not configured.", loadMs: null }),
-    getTtsPreferences: async () => ({ voice: "af_heart" as const, speed: 1, volume: 1, autoPlay: false }),
+    getTtsPreferences: async () => ({ voice: "af_heart" as const, speed: 1, volume: 1, playback: "off" as const }),
     saveTtsPreferences: async (preferences) => preferences,
     synthesizeSpeech: async () => ({ ok: false as const, code: "missing-engine" as const, detail: "Kokoro is not configured." }),
     cancelTts: async () => {},
