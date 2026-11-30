@@ -28,6 +28,16 @@ describe("spoken text", () => {
     expect(spoken).not.toContain("**");
   });
 
+  it("omits hidden reasoning and control tokens", () => {
+    const spoken = spokenText("Before <think>secret plan</think> after <|im_end|> the reply.");
+    expect(spoken).toContain("Before");
+    expect(spoken).toContain("after");
+    expect(spoken).toContain("the reply");
+    expect(spoken).not.toContain("secret");
+    expect(spoken).not.toContain("im_end");
+    expect(spoken).not.toContain("<|");
+  });
+
   it("keeps abbreviations and decimals together and bounds the queue", () => {
     const segments = speakableSegments("Dr. Eva lives in the U.S. and the total is 3.14 today. Please continue.");
     expect(segments.join(" ")).toContain("Dr. Eva");

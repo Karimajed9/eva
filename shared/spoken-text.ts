@@ -21,6 +21,8 @@ export const MAX_SEGMENT_CHARS = 500;
 
 export function spokenText(source: string): string {
   let text = source.replace(/\r\n/g, "\n");
+  text = text.replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, " ");
+  text = text.replace(/<\|[^|>]{1,40}\|>/g, " ");
   text = text.replace(/```[\w-]*\n?[\s\S]*?```/g, " code block omitted. ");
   text = text.replace(/`[^`\n]{1,80}`/g, (token) => ` ${token.slice(1, -1)} `);
   text = text.replace(/`[^`]*`/g, " code omitted. ");
@@ -44,7 +46,11 @@ export function spokenText(source: string): string {
 }
 
 export function speakableSegments(source: string): string[] {
-  const spoken = spokenText(source);
+  return segmentsOfSpoken(spokenText(source));
+}
+
+/** Sentence splits of text that has already been normalized for speech. */
+export function segmentsOfSpoken(spoken: string): string[] {
   if (spoken.length === 0) {
     return [];
   }
@@ -68,6 +74,39 @@ export function speakableSegments(source: string): string[] {
     parts.push(tail);
   }
   return boundSegments(mergeShort(parts.flatMap(splitLong)));
+}
+
+/**
+ * Segments that cannot change when more text arrives.
+ * The latest sentence stays held, because a later short sentence may join it.
+ */
+export function stableSpokenSegments(spoken: string): string[] {
+  const { complete, tail } = splitSpoken(spoken);
+  if (tail.length > MAX_SEGMENT_CHARS) {
+    const pieces = splitLong(tail);
+    const merged = mergeShort([...complete, ...pieces.slice(0, -1)]);
+    return merged.slice(0, -1);
+  }
+  return mergeShort(complete).slice(0, -1);
+}
+
+function splitSpoken(spoken: string): { complete: string[]; tail: string } {
+  const complete: string[] = [];
+  let start = 0;
+  for (let index = 0; index < spoken.length; index += 1) {
+    const mark = spoken[index];
+    if ((mark === "." || mark === "!" || mark === "?") && boundary(spoken, index)) {
+      while (index + 1 < spoken.length && spoken[index + 1] === ".") {
+        index += 1;
+      }
+      const piece = spoken.slice(start, index + 1).trim();
+      if (piece.length > 0) {
+        complete.push(piece);
+      }
+      start = index + 1;
+    }
+  }
+  return { complete, tail: spoken.slice(start).trim() };
 }
 
 function boundary(text: string, index: number): boolean {
