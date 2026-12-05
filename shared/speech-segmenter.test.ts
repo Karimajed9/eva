@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { speakableSegments } from "./spoken-text";
-import { OPENING_SHORT_CHARS, SpeechSegmenter } from "./speech-segmenter";
+import { OPENING_SHORT_CHARS, SPEECH_WORK_LIMIT, SpeechSegmenter } from "./speech-segmenter";
 
 const first = "The weather today is bright and clear across the whole valley.";
 const second = "The river stays quiet until the evening wind arrives.";
@@ -202,26 +202,101 @@ describe("incremental speech segments", () => {
     expect(next?.text).toBe("The river stays quiet until evening now.");
   });
 
-  it("keeps the accepted prefix when the reply passes the spoken limit", () => {
+  it("speaks the whole reply past the old character and segment caps", () => {
     const sentence = "This sentence is long enough to be spoken on its own today.";
+    const parts = Array.from({ length: 120 }, (_, index) => `${sentence.slice(0, -1)} ${index}.`);
+    const text = parts.join(" ");
+    expect(text.length).toBeGreaterThan(4_000);
+    expect(parts.length).toBeGreaterThan(80);
     const segmenter = new SpeechSegmenter();
-    let built = "";
-    while (built.length <= 4_000) {
-      built += `${sentence} `;
-      segmenter.append(`${sentence} `);
-    }
-    expect(segmenter.overLimit()).toBe(true);
+    segmenter.observe(text);
     const spoken: string[] = [];
-    let next = segmenter.pull(true);
-    while (next) {
-      spoken.push(next);
-      next = segmenter.pull(true);
+    const ids: number[] = [];
+    let peak = 0;
+    for (let guard = 0; guard < parts.length + 5; guard += 1) {
+      peak = Math.max(peak, segmenter.working());
+      const next = segmenter.claim(true);
+      if (!next) {
+        break;
+      }
+      spoken.push(next.text);
+      ids.push(next.id);
+      expect(next.start).toBeGreaterThanOrEqual(ids.length === 1 ? 0 : (spoken.length > 1 ? 0 : 0));
+    }
+    expect(spoken).toEqual(parts);
+    expect(ids).toEqual(parts.map((_, index) => index + 1));
+    expect(peak).toBeLessThan(SPEECH_WORK_LIMIT);
+    expect(segmenter.working()).toBe(0);
+  });
+});
+
+function sentencesFor(target: number): string[] {
+  const parts: string[] = [];
+  let total = 0;
+  let index = 1;
+  while (total < target) {
+    const sentence = `Sentence ${index} is long enough to be spoken on its own today.`;
+    parts.push(sentence);
+    total += sentence.length + 1;
+    index += 1;
+  }
+  return parts;
+}
+
+describe("long replies stay complete without a second copy", () => {
+  for (const size of [4_000, 8_000, 20_000, 50_000]) {
+    it(`speaks ${size} characters once and keeps the working buffer bounded`, () => {
+      const parts = sentencesFor(size);
+      const text = parts.join(" ");
+      expect(text.length).toBeGreaterThanOrEqual(size);
+      if (size >= 8_000) {
+        expect(parts.length).toBeGreaterThan(80);
+      }
+      const segmenter = new SpeechSegmenter();
+      segmenter.observe(text);
+      const spoken: string[] = [];
+      const ids: number[] = [];
+      let previousEnd = -1;
+      let peak = 0;
+      for (let guard = 0; guard < parts.length + 5; guard += 1) {
+        peak = Math.max(peak, segmenter.working());
+        const next = segmenter.claim(true);
+        if (!next) {
+          break;
+        }
+        spoken.push(next.text);
+        ids.push(next.id);
+        expect(next.start).toBeGreaterThan(previousEnd);
+        previousEnd = next.end;
+      }
+      expect(spoken).toEqual(parts);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(ids[0]).toBe(1);
+      expect(ids.at(-1)).toBe(parts.length);
+      expect(peak).toBeLessThan(SPEECH_WORK_LIMIT);
+      expect(segmenter.working()).toBe(0);
+    });
+  }
+
+  it("skips a huge unfinished code fence without storing it", () => {
+    const text = `Before the block. \`\`\`\n${"x".repeat(30_000)}\n\`\`\` After the block is spoken today.`;
+    const segmenter = new SpeechSegmenter();
+    segmenter.observe(text);
+    const spoken: string[] = [];
+    let peak = 0;
+    for (let guard = 0; guard < 8; guard += 1) {
+      peak = Math.max(peak, segmenter.working());
+      const next = segmenter.claim(true);
+      if (!next) {
+        break;
+      }
+      spoken.push(next.text);
     }
     const joined = spoken.join(" ");
-    expect(joined.length).toBeGreaterThan(500);
-    expect(joined.length).toBeLessThanOrEqual(4_000);
-    expect(joined).toContain("spoken on its own");
-    segmenter.append("This trailing sentence should not be spoken after the limit today.");
-    expect(segmenter.pull(true)).toBeNull();
+    expect(joined).toContain("Before the block");
+    expect(joined).toContain("After the block");
+    expect(joined).toContain("code block omitted");
+    expect(joined).not.toContain("xxx");
+    expect(peak).toBeLessThan(SPEECH_WORK_LIMIT);
   });
 });

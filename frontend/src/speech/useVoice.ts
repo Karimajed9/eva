@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { BackendState } from "../../../shared/contract";
-import { speakableSegments } from "../../../shared/spoken-text";
+import { SpeechSegmenter } from "../../../shared/speech-segmenter";
 import type { TtsResult } from "../../../shared/tts";
 import {
   defaultTtsPreferences,
@@ -185,8 +185,9 @@ export function useVoice(
   }
 
   function speak(text: string, index: number | null): void {
-    const segments = speakableSegments(text);
-    if (segments.length === 0) {
+    const probe = new SpeechSegmenter();
+    probe.observe(text);
+    if (!probe.ready(true)) {
       setPhase("error");
       setNotice("Nothing to speak.");
       return;
@@ -207,116 +208,34 @@ export function useVoice(
     setActiveIndex(index);
     setPhase("preparing");
     setNotice("Preparing speech on this machine.");
-    void run(epoch, segments);
+    const pipeline = openStream(epoch, true, index);
+    stream.current = pipeline;
+    pipeline.speakAll(text);
   }
   speakRef.current = speak;
 
-  async function run(epoch: number, segments: string[]): Promise<void> {
-    const api = window.eva;
-    if (!api || coreState !== "up") {
-      if (epoch === generation.current) {
-        setPhase("error");
-        setNotice("The local core is not running.");
-      }
-      return;
-    }
-    const settled = await whenAudioRouteReady();
-    if (epoch !== generation.current) {
-      return;
-    }
-    if (!settled) {
-      setPhase("error");
-      setNotice("Audio devices could not be listed.");
-      return;
-    }
-    if (!playbackAllowed()) {
-      setPhase("error");
-      setNotice("The selected speaker is disconnected. Choose a device or system default before EVA speaks.");
-      return;
-    }
-    const started = performance.now();
-    let firstSound: number | null = null;
-    let elapsed = 0;
-    let audioMs = 0;
-    let loadMs: number | null = null;
-    try {
-      let pending = request(api, segments[0] ?? "", preferencesRef.current);
-      for (let index = 0; index < segments.length; index += 1) {
-        const result = await pending;
-        if (epoch !== generation.current) {
-          return;
-        }
-        if (!result.ok) {
-          setPhase("error");
-          setNotice(result.detail);
-          return;
-        }
-        elapsed += result.elapsedMs;
-        audioMs += result.audioMs;
-        loadMs = result.loadMs ?? loadMs;
-        const next = segments[index + 1];
-        if (next) {
-          pending = request(api, next, preferencesRef.current);
-        }
-        if (!playbackAllowed()) {
-          setPhase("error");
-          setLevel(0);
-          setNotice("The selected speaker is disconnected. Choose a device or system default before EVA speaks.");
-          return;
-        }
-        setPhase("speaking");
-        await audioPlayer().play(result.audio, preferencesRef.current.volume, setLevel, () => {
-          if (firstSound === null) {
-            firstSound = Math.round(performance.now() - started);
-          }
-        });
-        if (epoch !== generation.current) {
-          return;
-        }
-      }
-      await audioPlayer().whenDrained();
-      if (epoch !== generation.current) {
-        return;
-      }
-      setPhase("idle");
-      setActiveIndex(null);
-      setLevel(0);
-      setNotice(`Spoke in ${(elapsed / 1000).toFixed(1)} s · audio ${(audioMs / 1000).toFixed(1)} s.`);
-      const load = loadMs === null ? "model already loaded" : `model load ${(loadMs / 1000).toFixed(1)} s`;
-      const first = firstSound === null ? "" : ` · first sound ${(firstSound / 1000).toFixed(1)} s`;
-      setTimingTitle(`${load} · synthesis ${(elapsed / 1000).toFixed(1)} s${first}`);
-    } catch (error) {
-      if (epoch === generation.current) {
-        setPhase("error");
-        setLevel(0);
-        setNotice(error instanceof Error && error.message.length > 0 ? error.message : "Local speech failed.");
-      }
-    }
-  }
-
   function feedAssistant(pipeline: SpeechPipeline): void {
     const last = conversation.messages.at(-1);
-    if (!last || last.role !== "assistant" || !last.text.startsWith(fed.current)) {
+    if (!last || last.role !== "assistant" || (fed.current.length > 0 && !last.text.startsWith(fed.current))) {
       return;
     }
-    const delta = last.text.slice(fed.current.length);
-    if (delta.length === 0) {
+    if (last.text === fed.current) {
       return;
     }
     fed.current = last.text;
-    pipeline.push(delta);
+    pipeline.sync(last.text);
   }
 
-  function openStream(epoch: number): SpeechPipeline {
+  function openStream(epoch: number, manual = false, pinIndex: number | null = null): SpeechPipeline {
     const disconnected = "The selected speaker is disconnected. Choose a device or system default before EVA speaks.";
     return new SpeechPipeline({
       now: () => performance.now(),
       origin: performance.now(),
       generation: epoch,
-      live: () => generation.current === epoch && !suppressed.current,
+      live: () => generation.current === epoch && (manual || !suppressed.current),
       async synthesize(segment) {
         const settled = await whenAudioRouteReady();
-        if (generation.current !== epoch || suppressed.current) {
+        if (generation.current !== epoch || (!manual && suppressed.current)) {
           return { ok: false, code: "cancelled", detail: "Speech stopped." };
         }
         if (!settled) {
@@ -332,14 +251,18 @@ export function useVoice(
         return request(api, segment.text, preferencesRef.current);
       },
       async play(audio, onStart, onEnded) {
-        if (generation.current !== epoch || suppressed.current) {
+        if (generation.current !== epoch || (!manual && suppressed.current)) {
           return;
         }
         if (!playbackAllowed()) {
           throw new Error(disconnected);
         }
-        const last = conversation.messages.length - 1;
-        setActiveIndex(last >= 0 ? last : null);
+        if (manual) {
+          setActiveIndex(pinIndex);
+        } else {
+          const last = conversation.messages.length - 1;
+          setActiveIndex(last >= 0 ? last : null);
+        }
         await audioPlayer().play(audio, preferencesRef.current.volume, setLevel, onStart, onEnded);
       },
       drained: () => audioPlayer().whenDrained(),
@@ -348,7 +271,7 @@ export function useVoice(
         void window.eva?.cancelTts();
       },
       onPhase: (phase, notice) => {
-        if (generation.current !== epoch || suppressed.current) {
+        if (generation.current !== epoch || (!manual && suppressed.current)) {
           return;
         }
         setPhase(phase);

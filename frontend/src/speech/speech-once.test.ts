@@ -23,7 +23,7 @@ function rig(options: { playEnds?: boolean; generation?: number } = {}) {
     generation: options.generation ?? 7,
     live: () => true,
     async synthesize(segment) {
-      synthesized.push(segment);
+      synthesized.push({ ...segment, text: segment.text });
       return ok();
     },
     async play(_audio, onStart, onEnded) {
@@ -85,12 +85,7 @@ describe("exactly once speech segments", () => {
       const ids = run.synthesized.map((segment) => segment.id);
       expect(new Set(ids).size).toBe(ids.length);
       expect(ids).toEqual(ids.map((_, index) => index + 1));
-      if (count < 100) {
-        expect(run.synthesized.map((segment) => segment.text)).toEqual(source);
-      } else {
-        expect(run.synthesized.length).toBeLessThan(source.length);
-        expect(run.synthesized.join(" ").length).toBeLessThanOrEqual(4_000);
-      }
+      expect(run.synthesized.map((segment) => segment.text)).toEqual(source);
       expect(run.played).toHaveLength(run.synthesized.length);
       const trace = run.pipeline.trace();
       expect(trace.every((item) => item.stage === "completed")).toBe(true);
@@ -291,7 +286,7 @@ describe("exactly once speech segments", () => {
     }, 8_000);
     const ids = run.synthesized.map((segment) => segment.id);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(run.synthesized.map((segment) => segment.text).join(" ")).not.toContain("trailing sentence");
+    expect(run.synthesized.map((segment) => segment.text).join(" ")).toContain("trailing sentence");
     expect(run.played.length).toBe(ids.length);
   });
 });

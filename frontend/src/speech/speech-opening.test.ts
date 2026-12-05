@@ -28,7 +28,7 @@ function rig() {
       };
     },
     async synthesize(segment) {
-      synthesized.push(segment);
+      synthesized.push({ ...segment, text: segment.text });
       return ok();
     },
     async play(_audio, onStart, onEnded) {

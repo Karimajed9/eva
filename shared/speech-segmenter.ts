@@ -1,13 +1,10 @@
-import {
-  MAX_SPOKEN_CHARS,
-  segmentsOfSpoken,
-  spokenText,
-  spokenTextExceedsLimit,
-  stableSpokenSegments,
-} from "./spoken-text";
+import { segmentsOfSpoken, spokenText, stableSpokenSegments } from "./spoken-text";
 
-/** Raw buffer cap. Spoken text is already capped; this bounds markdown and unfinished constructs. */
-const MAX_RAW_CHARS = MAX_SPOKEN_CHARS * 2;
+/**
+ * Working copy of text that is not yet spoken.
+ * The assistant message itself is not copied. A code fence or link body past this window is skipped, not stored.
+ */
+export const SPEECH_WORK_LIMIT = 8_000;
 
 /**
  * Opening sentences at or under this length are introductory.
@@ -37,30 +34,53 @@ export interface SpeechSegment {
 }
 
 export class SpeechSegmenter {
-  private raw = "";
-  private cursor = 0;
-  private consumed = "";
+  /** Caller-owned reply, or the unprocessed tail when this segmenter appended the text itself. */
+  private source = "";
+  private owns = true;
+  private readAt = 0;
+  /** Raw prefix held while a huge construct after it is skipped. Bounded by SPEECH_WORK_LIMIT. */
+  private held = "";
+  private spokenAt = 0;
   private nextId = 1;
-  private blocked = false;
   private openingReleased = false;
 
+  /** Read the assistant message in place. Does not copy it. */
+  observe(source: string): void {
+    if (!this.owns && source === this.source) {
+      return;
+    }
+    if (this.nextId === 1 && this.readAt === 0 && this.held.length === 0) {
+      this.owns = false;
+      this.source = source;
+      return;
+    }
+    if (!this.owns && (source.startsWith(this.source) || this.matchesReadPrefix(source))) {
+      this.source = source;
+      return;
+    }
+    if (this.owns && this.nextId === 1 && this.readAt === 0 && this.held.length === 0) {
+      this.owns = false;
+      this.source = source;
+    }
+  }
+
   append(chunk: string): void {
-    if (chunk.length === 0 || this.blocked) {
+    if (chunk.length === 0) {
       return;
     }
-    const room = MAX_RAW_CHARS - this.raw.length;
-    if (room <= 0) {
-      this.blocked = true;
-      return;
+    if (!this.owns) {
+      this.source = this.held + this.source.slice(this.readAt);
+      this.held = "";
+      this.readAt = 0;
+      this.owns = true;
     }
-    this.raw += chunk.slice(0, room);
-    const closed = this.raw.slice(0, closedEnd(this.raw));
-    if (this.raw.length >= MAX_RAW_CHARS || spokenTextExceedsLimit(closed)) {
-      this.blocked = true;
-      if (spokenTextExceedsLimit(closed)) {
-        this.raw = closed;
-      }
-    }
+    this.source += chunk;
+  }
+
+  /** Extra characters kept by the segmenter, not counting a message passed to observe. */
+  working(): number {
+    const owned = this.owns ? Math.max(0, this.source.length - this.readAt) : 0;
+    return this.held.length + owned;
   }
 
   /** One segment. Pass true after generation completes so a held fragment is included. */
@@ -73,41 +93,47 @@ export class SpeechSegmenter {
    * The cursor only moves forward, so a span cannot be claimed twice.
    */
   claim(flush = false): SpeechSegment | null {
-    const spoken = this.spoken(flush);
-    this.resync(spoken);
-    const next = this.preview(spoken, flush);
+    for (let guard = 0; guard < 8 && this.absorb(flush); guard += 1) {
+      // A huge fence, think block, or link was dropped from the working text.
+    }
+    const view = this.view(flush);
+    if (!view) {
+      return null;
+    }
+    const next = this.preview(view.spoken, flush);
     if (!next) {
       return null;
     }
-    this.cursor = next.end;
-    if (spoken[this.cursor] === " ") {
-      this.cursor += 1;
+    const cut = cutForClaim(this.held, this.source, this.readAt, view.limit, next.text);
+    if (!cut) {
+      return null;
     }
-    this.consumed = spoken.slice(0, this.cursor);
+    this.held = cut.held;
+    this.readAt = cut.readAt;
+    this.compact();
     const id = this.nextId;
     this.nextId += 1;
-    return { id, text: next.text, start: next.start, end: next.end };
+    const start = this.spokenAt + next.start;
+    const end = this.spokenAt + next.end;
+    this.spokenAt = end + 1;
+    return { id, text: next.text, start, end };
   }
 
   ready(flush = false): boolean {
-    const spoken = this.spoken(flush);
-    this.resync(spoken);
-    return this.preview(spoken, flush) !== null;
-  }
-
-  /** Accepted speech hit the spoken-text cap. Further appends are ignored. */
-  overLimit(): boolean {
-    return this.blocked;
+    for (let guard = 0; guard < 8 && this.absorb(flush); guard += 1) {
+      // Same skip as claim, so a following sentence is visible to the caller.
+    }
+    const view = this.view(flush);
+    return view !== null && this.preview(view.spoken, flush) !== null;
   }
 
   /** A short opening sentence is buffered and the next sentence is not ready. */
   holdingOpening(): boolean {
-    if (this.openingReleased || this.blocked) {
+    if (this.openingReleased || this.nextId !== 1) {
       return false;
     }
-    const spoken = this.spoken(false);
-    this.resync(spoken);
-    return this.openingDecision(spoken, false) === "hold";
+    const view = this.view(false);
+    return view !== null && this.openingDecision(view.spoken, false) === "hold";
   }
 
   /** Stop waiting. The buffered opening sentences can be claimed on the next pull. */
@@ -116,36 +142,78 @@ export class SpeechSegmenter {
   }
 
   reset(): void {
-    this.raw = "";
-    this.cursor = 0;
-    this.consumed = "";
+    this.source = "";
+    this.owns = true;
+    this.readAt = 0;
+    this.held = "";
+    this.spokenAt = 0;
     this.nextId = 1;
-    this.blocked = false;
     this.openingReleased = false;
   }
 
-  private spoken(flush: boolean): string {
-    const closed = this.raw.slice(0, closedEnd(this.raw));
-    if (!this.blocked && spokenTextExceedsLimit(closed)) {
-      this.blocked = true;
-      this.raw = closed;
+  private matchesReadPrefix(source: string): boolean {
+    if (source.length < this.readAt) {
+      return false;
     }
-    const source = flush || this.blocked ? closeMarkdown(this.raw) : closed;
-    return spokenText(source);
+    for (let index = 0; index < this.readAt; index += 1) {
+      if (source[index] !== this.source[index]) {
+        return false;
+      }
+    }
+    return true;
   }
 
-  /** If earlier characters change, keep only the still-matching prefix. Never rewind to replay a finished span. */
-  private resync(spoken: string): void {
-    const limit = Math.min(this.cursor, spoken.length, this.consumed.length);
-    let index = 0;
-    while (index < limit && spoken[index] === this.consumed[index]) {
-      index += 1;
-    }
-    if (index === this.cursor) {
+  private compact(): void {
+    if (!this.owns || this.readAt === 0) {
       return;
     }
-    this.cursor = index;
-    this.consumed = spoken.slice(0, index);
+    this.source = this.source.slice(this.readAt);
+    this.readAt = 0;
+  }
+
+  /** Drop a construct whose body is outside the working window. Returns true when the cursor moved. */
+  private absorb(flush: boolean): boolean {
+    const start = this.readAt;
+    if (start >= this.source.length) {
+      return false;
+    }
+    const windowEnd = Math.min(this.source.length, start + SPEECH_WORK_LIMIT);
+    const slice = this.source.slice(start, windowEnd);
+    const closed = closedEnd(slice);
+    if (!flush && closed >= slice.length) {
+      return false;
+    }
+    if (!flush && windowEnd >= this.source.length) {
+      return false;
+    }
+    const at = start + closed;
+    const skipped = skipHuge(this.source, at, windowEnd, flush);
+    if (!skipped) {
+      return false;
+    }
+    const prefix = this.source.slice(start, at);
+    if (this.held.length + prefix.length + skipped.raw.length > SPEECH_WORK_LIMIT) {
+      return false;
+    }
+    this.held += prefix + skipped.raw;
+    this.readAt = skipped.end;
+    return this.readAt > start;
+  }
+
+  private view(flush: boolean): { spoken: string; limit: number } | null {
+    if (this.readAt >= this.source.length && this.held.length === 0) {
+      return null;
+    }
+    const start = this.readAt;
+    const end = Math.min(this.source.length, start + SPEECH_WORK_LIMIT);
+    const raw = this.held + this.source.slice(start, end);
+    const closed = flush ? closeMarkdown(raw) : raw.slice(0, closedEnd(raw));
+    const spoken = spokenText(closed);
+    if (spoken.length === 0) {
+      return null;
+    }
+    const sourceUsed = Math.max(0, Math.min(end - start, closed.length - this.held.length));
+    return { spoken, limit: start + sourceUsed };
   }
 
   private preview(spoken: string, flush: boolean): { text: string; start: number; end: number } | null {
@@ -156,19 +224,17 @@ export class SpeechSegmenter {
     if (opening) {
       return opening;
     }
-    const rest = spoken.slice(this.cursor);
-    const planned = flush || this.blocked ? segmentsOfSpoken(rest) : stableSpokenSegments(rest);
+    const planned = flush ? segmentsOfSpoken(spoken) : stableSpokenSegments(spoken);
     const text = planned.find((part) => part.length > 0);
     if (!text) {
       return null;
     }
-    const trimmed = rest.trimStart();
-    const lead = rest.length - trimmed.length;
+    const trimmed = spoken.trimStart();
+    const lead = spoken.length - trimmed.length;
     if (!trimmed.startsWith(text)) {
       return null;
     }
-    const start = this.cursor + lead;
-    return { text, start, end: start + text.length };
+    return { text, start: lead, end: lead + text.length };
   }
 
   /**
@@ -177,12 +243,11 @@ export class SpeechSegmenter {
    * when the opening sentence is already long enough to speak.
    */
   private openingDecision(spoken: string, flush: boolean): { text: string; start: number; end: number } | "hold" | null {
-    if (flush || this.blocked || this.cursor !== 0) {
+    if (flush || this.nextId !== 1) {
       return null;
     }
-    const rest = spoken.slice(this.cursor);
-    const trimmed = rest.trimStart();
-    const lead = rest.length - trimmed.length;
+    const trimmed = spoken.trimStart();
+    const lead = spoken.length - trimmed.length;
     const sentences = stableSpokenSegments(trimmed);
     if (sentences.length === 0) {
       return null;
@@ -203,9 +268,102 @@ export class SpeechSegmenter {
       return null;
     }
     const text = trimmed.slice(0, endInTrimmed);
-    const start = this.cursor + lead;
-    return { text, start, end: start + text.length };
+    return { text, start: lead, end: lead + text.length };
   }
+}
+
+function cutForClaim(
+  held: string,
+  source: string,
+  readAt: number,
+  limit: number,
+  claimed: string,
+): { held: string; readAt: number } | null {
+  const span = Math.max(0, limit - readAt);
+  const total = held.length + span;
+  let low = 1;
+  let high = total;
+  let found = -1;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const spoken = spokenText(piece(held, source, readAt, mid));
+    if (spoken.startsWith(claimed)) {
+      found = mid;
+      high = mid - 1;
+    } else {
+      low = mid + 1;
+    }
+  }
+  if (found < 0) {
+    return null;
+  }
+  if (found <= held.length) {
+    return { held: held.slice(found), readAt };
+  }
+  return { held: "", readAt: readAt + (found - held.length) };
+}
+
+function piece(held: string, source: string, readAt: number, cut: number): string {
+  if (cut <= held.length) {
+    return held.slice(0, cut);
+  }
+  return held + source.slice(readAt, readAt + (cut - held.length));
+}
+
+function skipHuge(
+  source: string,
+  at: number,
+  windowEnd: number,
+  flush: boolean,
+): { raw: string; end: number } | null {
+  if (source.startsWith("```", at)) {
+    const close = source.indexOf("```", at + 3);
+    if (close < 0) {
+      return flush ? { raw: "```\n```", end: source.length } : null;
+    }
+    if (close + 3 <= windowEnd) {
+      return null;
+    }
+    return { raw: "```\n```", end: close + 3 };
+  }
+  const think = thinkAt(source, at);
+  if (think > 0) {
+    const rest = source.slice(at);
+    const close = rest.search(/<\/think(?:ing)?>/i);
+    if (close < 0) {
+      return flush ? { raw: "<think></think>", end: source.length } : null;
+    }
+    const end = at + close + (rest.slice(close).match(/^<\/think(?:ing)?>/i)?.[0].length ?? 0);
+    if (end <= windowEnd) {
+      return null;
+    }
+    return { raw: "<think></think>", end };
+  }
+  if (source[at] === "`") {
+    const close = source.indexOf("`", at + 1);
+    if (close < 0) {
+      return flush ? { raw: "`code omitted`", end: source.length } : null;
+    }
+    if (close <= windowEnd) {
+      return null;
+    }
+    return { raw: "`code omitted`", end: close + 1 };
+  }
+  if (source[at] === "[") {
+    const labelEnd = source.indexOf("]", at + 1);
+    if (labelEnd < 0 || source[labelEnd + 1] !== "(") {
+      return null;
+    }
+    const close = source.indexOf(")", labelEnd + 2);
+    if (close < 0) {
+      return flush ? { raw: ` ${source.slice(at + 1, labelEnd)} `, end: source.length } : null;
+    }
+    if (close <= windowEnd) {
+      return null;
+    }
+    return { raw: ` ${source.slice(at + 1, labelEnd)} `, end: close + 1 };
+  }
+  return null;
 }
 
 function coverEnd(trimmed: string, parts: string[]): number {

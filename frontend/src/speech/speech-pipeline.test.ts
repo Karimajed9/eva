@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TtsResult } from "../../../shared/tts";
-import { SPEECH_LOOKAHEAD, SPEECH_TRUNCATED, SpeechPipeline, type SpeechPipelineDeps } from "./speech-pipeline";
+import { SPEECH_LOOKAHEAD, SpeechPipeline, type SpeechPipelineDeps } from "./speech-pipeline";
 
 const first = "The weather today is bright and clear across the whole valley.";
 const second = "The river stays quiet until the evening wind arrives.";
@@ -42,8 +42,9 @@ function harness(overrides: Partial<SpeechPipelineDeps> = {}) {
     onTimings() {},
     ...overrides,
   };
+  const pipeline = new SpeechPipeline(deps);
   return {
-    pipeline: new SpeechPipeline(deps),
+    pipeline,
     synthesized,
     played,
     phases,
@@ -51,6 +52,7 @@ function harness(overrides: Partial<SpeechPipelineDeps> = {}) {
       live = false;
     },
     releasePlay: () => releasePlay(),
+    peakBuffered: () => pipeline.peakBuffered(),
   };
 }
 
@@ -250,7 +252,7 @@ describe("streaming speech pipeline", () => {
     expect(rig.played).toHaveLength(sentences.length);
   });
 
-  it("finishes the accepted prefix and says when speech is truncated", async () => {
+  it("speaks a long reply through to the last sentence", async () => {
     const rig = harness({
       async play(audio, onStart, onEnded) {
         rig.played.push(audio);
@@ -259,20 +261,47 @@ describe("streaming speech pipeline", () => {
       },
     });
     const sentence = "This sentence is long enough to be spoken on its own today.";
-    let built = "";
-    while (built.length <= 4_000) {
-      built += `${sentence} `;
-    }
-    rig.pipeline.push(built);
-    rig.pipeline.push(" This trailing sentence should not be spoken after the limit today.");
+    const parts = Array.from({ length: 80 }, () => sentence);
+    const trailing = "This trailing sentence should be spoken after the old limit today.";
+    rig.pipeline.sync(`${parts.join(" ")} ${trailing}`);
     rig.pipeline.finish();
     await settle(800);
-    const spoken = rig.synthesized.join(" ");
-    expect(spoken.length).toBeGreaterThan(500);
-    expect(spoken.length).toBeLessThanOrEqual(4_000);
-    expect(spoken).not.toContain("trailing sentence");
-    expect(rig.phases.some((phase) => phase.includes(SPEECH_TRUNCATED))).toBe(true);
+    expect(rig.synthesized.at(-1)).toBe(trailing);
+    expect(rig.synthesized).toHaveLength(parts.length + 1);
+    expect(rig.peakBuffered()).toBeLessThan(8_000);
+    expect(rig.phases.some((phase) => /truncated/i.test(phase))).toBe(false);
   });
+});
+
+describe("long streaming replies", () => {
+  for (const size of [4_000, 8_000, 20_000, 50_000]) {
+    it(`speaks ${size} characters in order without growing the queue`, async () => {
+      const sentence = "Sentence N is long enough to be spoken on its own today.";
+      const parts: string[] = [];
+      let total = 0;
+      let index = 1;
+      while (total < size) {
+        const line = sentence.replace("N", String(index));
+        parts.push(line);
+        total += line.length + 1;
+        index += 1;
+      }
+      const rig = harness({
+        async play(audio, onStart, onEnded) {
+          rig.played.push(audio);
+          onStart();
+          onEnded?.();
+        },
+      });
+      rig.pipeline.sync(parts.join(" "));
+      rig.pipeline.finish();
+      await settle(Math.max(400, parts.length * 6));
+      expect(rig.synthesized).toEqual(parts);
+      expect(new Set(rig.synthesized).size).toBe(parts.length);
+      expect(rig.played).toHaveLength(parts.length);
+      expect(rig.peakBuffered()).toBeLessThan(8_000);
+    }, 20_000);
+  }
 });
 
 async function settle(turns = 40): Promise<void> {
