@@ -15,40 +15,60 @@ describe("incremental speech segments", () => {
     expect(segmenter.pull()).toBe(second);
   });
 
-  it("holds a short fragment until it can join a sentence", () => {
+  it("does not cut a sentence before its period", () => {
+    const words = "The weather today is bright and clear and the valley stays quiet while the reply is still being written".split(" ");
+    const segmenter = new SpeechSegmenter();
+    for (let index = 0; index < words.length; index += 1) {
+      segmenter.append(index === 0 ? words[index]! : ` ${words[index]}`);
+      expect(segmenter.pull()).toBeNull();
+    }
+    segmenter.append(".");
+    expect(segmenter.pull()).toBe(`${words.join(" ")}.`);
+  });
+
+  it("speaks a short finished utterance without waiting for more text", () => {
     const segmenter = new SpeechSegmenter();
     segmenter.append("Yes.");
+    expect(segmenter.pull()).toBe("Yes.");
+  });
+
+  it("does not let a bracket hold the rest of the reply", () => {
+    const segmenter = new SpeechSegmenter();
+    segmenter.append(`See [1] for the note. ${first}`);
+    expect(segmenter.pull()).toBe("See [1] for the note.");
+    expect(segmenter.pull()).toBe(first);
     expect(segmenter.pull()).toBeNull();
+  });
+
+  it("keeps a short finished utterance and the following sentence in order", () => {
+    const segmenter = new SpeechSegmenter();
+    segmenter.append("Yes.");
+    expect(segmenter.pull()).toBe("Yes.");
     segmenter.append(` ${first}`);
-    expect(segmenter.pull()).toBe(`Yes. ${first}`);
-    const flushed = new SpeechSegmenter();
-    flushed.append("Yes.");
-    expect(flushed.pull(true)).toBe("Yes.");
+    expect(segmenter.pull()).toBe(first);
   });
 
   it("keeps abbreviations, decimals, and chunk boundaries in order", () => {
     const full = "Dr. Eva lives in the U.S. and the total is 3.14 today. Please continue with this longer explanation today.";
     const segmenter = new SpeechSegmenter();
+    const spoken: string[] = [];
+    const take = (flush = false) => {
+      let next = segmenter.pull(flush);
+      while (next) {
+        spoken.push(next);
+        next = segmenter.pull(flush);
+      }
+    };
     segmenter.append("Dr");
     segmenter.append(". Eva lives in the U.S. and the total is ");
-    expect(segmenter.pull()).toBeNull();
+    take();
     segmenter.append("3.");
-    expect(segmenter.pull()).toBeNull();
+    take();
+    expect(spoken.some((part) => /is 3\.$/.test(part))).toBe(false);
     segmenter.append("14 today. ");
-    const spoken: string[] = [];
-    const opened = segmenter.pull();
-    expect(opened).toContain("3.14");
-    expect(opened).toContain("Dr. Eva");
-    if (opened) {
-      spoken.push(opened);
-    }
-    expect(segmenter.pull()).toBeNull();
+    take();
     segmenter.append("Please continue with this longer explanation today.");
-    let next = segmenter.pull(true);
-    while (next) {
-      spoken.push(next);
-      next = segmenter.pull(true);
-    }
+    take(true);
     expect(spoken.join(" ")).toBe(speakableSegments(full).join(" "));
     expect(spoken.join(" ")).toContain("Dr. Eva");
     expect(spoken.join(" ")).toContain("3.14");

@@ -239,6 +239,10 @@ export function useVoice(
           return;
         }
       }
+      await audioPlayer().whenDrained();
+      if (epoch !== generation.current) {
+        return;
+      }
       setPhase("idle");
       setActiveIndex(null);
       setLevel(0);
@@ -302,6 +306,7 @@ export function useVoice(
         setActiveIndex(last >= 0 ? last : null);
         await audioPlayer().play(audio, preferencesRef.current.volume, setLevel, onStart);
       },
+      drained: () => audioPlayer().whenDrained(),
       stopPlayback: () => player.current?.stop(),
       cancelSynthesis: () => {
         void window.eva?.cancelTts();

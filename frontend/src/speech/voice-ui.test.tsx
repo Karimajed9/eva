@@ -24,6 +24,7 @@ afterEach(() => {
     play: async () => {},
     setVolume() {},
     setSink: async () => "applied" as const,
+    whenDrained: async () => {},
     stop() {},
     close() {},
   }));
@@ -46,6 +47,7 @@ function player(): SpeechPlayer & { plays: number } {
     },
     setVolume() {},
     setSink: async () => "applied" as const,
+    whenDrained: async () => {},
     stop() {
       seen.release();
     },
@@ -173,6 +175,7 @@ describe("local speech playback", () => {
       stop() {},
       setVolume() {},
       setSink: async () => "applied" as const,
+      whenDrained: async () => {},
       close() {},
     }));
     render(<App />);
@@ -220,6 +223,7 @@ describe("local speech playback", () => {
       stop() {},
       setVolume() {},
       setSink: async () => "applied" as const,
+      whenDrained: async () => {},
       close() {},
     }));
     render(<App />);
@@ -275,6 +279,7 @@ describe("local speech playback", () => {
         live.push(volume);
       },
       setSink: async () => "applied" as const,
+      whenDrained: async () => {},
       stop() {
         release();
       },

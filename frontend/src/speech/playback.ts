@@ -1,3 +1,4 @@
+import { trimEdgeSilence } from "../../../shared/speech-silence";
 import { playbackAllowed, playbackSink, whenAudioRouteReady } from "./audio-route";
 
 const GAIN_RAMP_SECONDS = 0.03;
@@ -5,7 +6,10 @@ const GAIN_RAMP_SECONDS = 0.03;
 export type SinkResult = "applied" | "unsupported" | "failed";
 
 export interface SpeechPlayer {
-  play(wav: Uint8Array, volume: number, onLevel: (level: number) => void, onStart: () => void): Promise<void>;
+  /** Decode and schedule. Resolves when the buffer is on the timeline, not when it ends. */
+  play(wav: Uint8Array, volume: number, onLevel: (level: number) => void, onStart: (underrunMs?: number) => void): Promise<void>;
+  /** Resolves when every scheduled buffer has ended. */
+  whenDrained(): Promise<void>;
   setVolume(volume: number): void;
   setSink(sinkId: string): Promise<SinkResult>;
   stop(): void;
@@ -51,26 +55,48 @@ function rampGain(param: AudioParam, context: BaseAudioContext, volume: number):
 
 export function createSpeechPlayer(): SpeechPlayer {
   let context: AudioContext | null = null;
-  let source: AudioBufferSourceNode | null = null;
   let gain: GainNode | null = null;
   let analyser: AnalyserNode | null = null;
   let level = 1;
   let frame = 0;
   let stopped = false;
+  let timeline = 0;
+  let metering = false;
+  let appliedSink: string | null = null;
+  const sources = new Set<AudioBufferSourceNode>();
+  const drainWaiters: Array<() => void> = [];
   let sinkChain: Promise<void> = Promise.resolve();
 
-  function stopSource(): void {
-    cancelAnimationFrame(frame);
-    const current = source;
-    releaseGraph();
-    if (!current) {
+  function notifyDrain(): void {
+    if (sources.size > 0) {
       return;
     }
-    try {
-      current.stop();
-    } catch {
-      // The buffer already finished.
+    const waiters = drainWaiters.splice(0);
+    for (const waiter of waiters) {
+      waiter();
     }
+  }
+
+  function stopSources(): void {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    metering = false;
+    timeline = 0;
+    const active = [...sources];
+    sources.clear();
+    for (const node of active) {
+      try {
+        node.stop();
+      } catch {
+        // The buffer already finished.
+      }
+      node.disconnect();
+    }
+    gain?.disconnect();
+    analyser?.disconnect();
+    gain = null;
+    analyser = null;
+    notifyDrain();
   }
 
   function enqueueSink(sinkId: string): Promise<SinkResult> {
@@ -90,13 +116,18 @@ export function createSpeechPlayer(): SpeechPlayer {
     return job.then(() => result);
   }
 
-  function releaseGraph(): void {
-    source?.disconnect();
-    gain?.disconnect();
-    analyser?.disconnect();
-    source = null;
-    gain = null;
-    analyser = null;
+  function ensureGraph(active: AudioContext): void {
+    if (gain && analyser) {
+      return;
+    }
+    const gainNode = active.createGain();
+    gainNode.gain.value = playbackGain(level);
+    const meter = active.createAnalyser();
+    meter.fftSize = 256;
+    gainNode.connect(meter);
+    meter.connect(active.destination);
+    gain = gainNode;
+    analyser = meter;
   }
 
   return {
@@ -108,8 +139,17 @@ export function createSpeechPlayer(): SpeechPlayer {
     },
     async setSink(sinkId) {
       stopped = true;
-      stopSource();
+      appliedSink = null;
+      stopSources();
       return enqueueSink(sinkId);
+    },
+    whenDrained() {
+      if (sources.size === 0) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        drainWaiters.push(resolve);
+      });
     },
     async play(wav, volume, onLevel, onStart) {
       level = volume;
@@ -140,72 +180,87 @@ export function createSpeechPlayer(): SpeechPlayer {
       if (active.state === "suspended") {
         await active.resume();
       }
-      const routed = await applyContextSink(active, playbackSink());
-      if (stopped) {
-        onLevel(0);
-        return;
+      const sink = playbackSink();
+      if (appliedSink !== sink) {
+        const routed = await applyContextSink(active, sink);
+        if (stopped) {
+          onLevel(0);
+          return;
+        }
+        if (routed === "failed") {
+          throw new Error("EVA could not use the selected speaker.");
+        }
+        if (routed === "unsupported") {
+          throw new Error("This EVA build cannot route audio to a chosen speaker. Sound stays on the system default.");
+        }
+        appliedSink = sink;
       }
-      if (routed === "failed") {
-        throw new Error("EVA could not use the selected speaker.");
-      }
-      if (routed === "unsupported") {
-        throw new Error("This EVA build cannot route audio to a chosen speaker. Sound stays on the system default.");
-      }
-      const copy = new ArrayBuffer(wav.byteLength);
-      new Uint8Array(copy).set(wav);
+      const trimmed = trimEdgeSilence(wav);
+      const copy = new ArrayBuffer(trimmed.byteLength);
+      new Uint8Array(copy).set(trimmed);
       const buffer = await active.decodeAudioData(copy);
       if (stopped) {
         onLevel(0);
         return;
       }
-      releaseGraph();
-      const gainNode = active.createGain();
-      gainNode.gain.value = playbackGain(level);
-      const meter = active.createAnalyser();
-      meter.fftSize = 256;
+      ensureGraph(active);
       const node = active.createBufferSource();
       node.buffer = buffer;
-      node.connect(gainNode);
-      gainNode.connect(meter);
-      meter.connect(active.destination);
-      source = node;
-      gain = gainNode;
-      analyser = meter;
-      const samples = new Uint8Array(meter.fftSize);
-      const pump = () => {
-        if (stopped) {
-          return;
-        }
-        meter.getByteTimeDomainData(samples);
-        let sum = 0;
-        for (const value of samples) {
-          const centered = (value - 128) / 128;
-          sum += centered * centered;
-        }
-        onLevel(Math.min(1, Math.sqrt(sum / samples.length) * 4));
-        frame = requestAnimationFrame(pump);
-      };
-      await new Promise<void>((resolve) => {
-        node.onended = () => {
+      node.connect(gain!);
+      const now = active.currentTime;
+      const lead = 0.03;
+      let startAt = now + lead;
+      let underrunMs = 0;
+      if (timeline > now + 0.005) {
+        startAt = timeline;
+      } else if (timeline > 0 && now - timeline < 1) {
+        underrunMs = Math.round((startAt - timeline) * 1000);
+      }
+      const duration = typeof buffer.duration === "number" && Number.isFinite(buffer.duration) ? buffer.duration : 0;
+      node.start(startAt);
+      timeline = startAt + duration;
+      sources.add(node);
+      node.onended = () => {
+        node.disconnect();
+        sources.delete(node);
+        if (sources.size === 0) {
           cancelAnimationFrame(frame);
           onLevel(0);
-          if (source === node) {
-            source = null;
+          notifyDrain();
+        }
+      };
+      if (!metering) {
+        metering = true;
+        const meter = analyser!;
+        const samples = new Uint8Array(meter.fftSize);
+        const pump = () => {
+          if (stopped || sources.size === 0) {
+            metering = false;
+            frame = 0;
+            return;
           }
-          resolve();
+          meter.getByteTimeDomainData(samples);
+          let sum = 0;
+          for (const value of samples) {
+            const centered = (value - 128) / 128;
+            sum += centered * centered;
+          }
+          onLevel(Math.min(1, Math.sqrt(sum / samples.length) * 4));
+          frame = requestAnimationFrame(pump);
         };
-        onStart();
-        node.start();
-        pump();
-      });
+        frame = requestAnimationFrame(pump);
+      }
+      onStart(underrunMs);
     },
     stop() {
       stopped = true;
-      stopSource();
+      appliedSink = null;
+      stopSources();
     },
     close() {
       stopped = true;
-      stopSource();
+      appliedSink = null;
+      stopSources();
       const current = context;
       context = null;
       if (current && current.state !== "closed") {

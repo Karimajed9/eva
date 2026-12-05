@@ -18,14 +18,18 @@ export interface SpeechTimings {
   audioMs: number;
   playbackStartMs: number | null;
   gapMs: number;
+  underruns: number;
   loadMs: number | null;
+  firstSynthSubmitMs: number | null;
+  maxPending: number;
 }
 
 export interface SpeechPipelineDeps {
   now(): number;
   origin: number;
   synthesize(text: string): Promise<TtsResult>;
-  play(audio: Uint8Array, onStart: () => void): Promise<void>;
+  play(audio: Uint8Array, onStart: (underrunMs?: number) => void): Promise<void>;
+  drained?: () => Promise<void>;
   stopPlayback(): void;
   cancelSynthesis(): void;
   live(): boolean;
@@ -43,7 +47,6 @@ export class SpeechPipeline {
   private finishedInput = false;
   private pumping = false;
   private sawContent = false;
-  private lastPlayEnded: number | null = null;
 
   constructor(private readonly deps: SpeechPipelineDeps) {
     this.timings = {
@@ -54,7 +57,10 @@ export class SpeechPipeline {
       audioMs: 0,
       playbackStartMs: null,
       gapMs: 0,
+      underruns: 0,
       loadMs: null,
+      firstSynthSubmitMs: null,
+      maxPending: 0,
     };
   }
 
@@ -105,6 +111,7 @@ export class SpeechPipeline {
         this.timings.firstSegmentMs = Math.round(this.deps.now() - this.deps.origin);
       }
       this.pending.push(next);
+      this.timings.maxPending = Math.max(this.timings.maxPending, this.pending.length);
     }
     if (!this.truncated && this.segmenter.overLimit()) {
       this.truncated = true;
@@ -132,6 +139,12 @@ export class SpeechPipeline {
         const text = this.pending.shift();
         if (!text) {
           if (this.finishedInput) {
+            if (this.deps.drained) {
+              await this.deps.drained();
+            }
+            if (this.stopped || !this.deps.live()) {
+              return;
+            }
             this.deps.onPhase("idle", this.pauseNotice ?? spokenNotice(this.timings));
             this.publish();
           } else if (this.timings.playbackStartMs !== null) {
@@ -140,6 +153,9 @@ export class SpeechPipeline {
           return;
         }
         this.deps.onPhase("preparing", this.pauseNotice ?? "Preparing speech on this machine.");
+        if (this.timings.firstSynthSubmitMs === null) {
+          this.timings.firstSynthSubmitMs = Math.round(this.deps.now() - this.deps.origin);
+        }
         ahead = this.deps.synthesize(text);
       }
       const result = await ahead;
@@ -163,13 +179,13 @@ export class SpeechPipeline {
         ahead = this.deps.synthesize(next);
       }
       this.drain(this.finishedInput);
-      const started = this.deps.now();
-      if (this.lastPlayEnded !== null) {
-        this.timings.gapMs += Math.max(0, Math.round(started - this.lastPlayEnded));
-      }
       this.deps.onPhase("speaking", this.pauseNotice ?? "Speaking.");
       try {
-        await this.deps.play(result.audio, () => {
+        await this.deps.play(result.audio, (underrunMs = 0) => {
+          if (underrunMs > 15) {
+            this.timings.gapMs += underrunMs;
+            this.timings.underruns += 1;
+          }
           if (this.timings.playbackStartMs === null) {
             this.timings.playbackStartMs = Math.round(this.deps.now() - this.deps.origin);
             this.publish();
@@ -183,7 +199,6 @@ export class SpeechPipeline {
         this.deps.onPhase("error", error instanceof Error && error.message.length > 0 ? error.message : "Local speech failed.");
         return;
       }
-      this.lastPlayEnded = this.deps.now();
       if (this.stopped || !this.deps.live()) {
         return;
       }
@@ -204,6 +219,9 @@ export function speechTimingTitle(timings: SpeechTimings): string {
   if (timings.firstContentMs !== null && timings.firstSegmentMs !== null) {
     parts.push(`first phrase ${((timings.firstSegmentMs - timings.firstContentMs) / 1000).toFixed(1)} s`);
   }
+  if (timings.firstSynthSubmitMs !== null) {
+    parts.push(`synth queued ${(timings.firstSynthSubmitMs / 1000).toFixed(1)} s`);
+  }
   if (timings.playbackStartMs !== null) {
     parts.push(`playback ${(timings.playbackStartMs / 1000).toFixed(1)} s`);
   }
@@ -212,9 +230,13 @@ export function speechTimingTitle(timings: SpeechTimings): string {
   }
   if (timings.audioMs > 0) {
     parts.push(`audio ${(timings.audioMs / 1000).toFixed(1)} s`);
+    parts.push(`rtf ${(timings.synthesisMs / timings.audioMs).toFixed(2)}`);
   }
   if (timings.gapMs > 0) {
     parts.push(`gap ${(timings.gapMs / 1000).toFixed(1)} s`);
+  }
+  if (timings.underruns > 0) {
+    parts.push(`underruns ${timings.underruns}`);
   }
   return parts.join(" · ");
 }

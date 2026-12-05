@@ -146,10 +146,14 @@ export function closedEnd(raw: string): number {
     }
     if (raw[index] === "[") {
       const close = linkEnd(raw, index);
-      if (close < 0) {
+      if (close > 0) {
+        index = close;
+        continue;
+      }
+      if (danglingLink(raw, index)) {
         return index;
       }
-      index = close;
+      index += 1;
       continue;
     }
     if (raw[index] === "`") {
@@ -177,6 +181,16 @@ function thinkAt(raw: string, index: number): number {
   const slice = raw.slice(index);
   const match = /^<think(?:ing)?>/i.exec(slice);
   return match ? match[0].length : 0;
+}
+
+function danglingLink(raw: string, start: number): boolean {
+  const rest = raw.slice(start);
+  const labelEnd = rest.indexOf("]");
+  if (labelEnd < 0) {
+    return rest.length <= 80;
+  }
+  const after = rest[labelEnd + 1];
+  return after === undefined || after === "(";
 }
 
 function linkEnd(raw: string, start: number): number {

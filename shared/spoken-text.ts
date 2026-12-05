@@ -51,8 +51,7 @@ function normalizeSpoken(source: string): string {
   text = text.replace(/^\s*(\d+)[.)]\s+/gm, "$1, ");
   text = text.replace(/[*_~]+/g, "");
   text = text.replace(/[ \t]+\n/g, "\n");
-  text = text.replace(/\n{2,}/g, ". ");
-  text = text.replace(/\n/g, " ");
+  text = text.replace(/\n+/g, ". ");
   return text.replace(/\s{2,}/g, " ").trim();
 }
 
@@ -89,47 +88,21 @@ export function segmentsOfSpoken(spoken: string): string[] {
 
 /**
  * Complete sentences that can be spoken now.
- * A meaningful sentence is released as soon as it ends.
- * A short fragment stays held so it can join the next sentence.
- * The unfinished tail stays held unless it is already past the segment cap.
+ * A sentence is released when its closing punctuation arrives, including a short one.
+ * The unfinished tail stays held. A sentence is split only after MAX_SEGMENT_CHARS,
+ * and then on a phrase boundary.
  */
 export function stableSpokenSegments(spoken: string): string[] {
-  const { complete, tail } = splitSpoken(spoken);
+  const { complete, tail } = splitSentences(spoken);
   const pieces = complete.flatMap(splitLong);
   if (tail.length > MAX_SEGMENT_CHARS) {
     const extra = splitLong(tail);
     pieces.push(...extra.slice(0, -1));
   }
-  return releasable(pieces);
+  return pieces.filter((part) => part.length > 0);
 }
 
-function releasable(pieces: string[]): string[] {
-  const released: string[] = [];
-  let held = "";
-  for (const piece of pieces) {
-    const combined = held.length === 0 ? piece : `${held} ${piece}`;
-    if (piece.length < SHORT_FRAGMENT_CHARS && combined.length <= MAX_SEGMENT_CHARS) {
-      held = combined;
-      continue;
-    }
-    if (held.length > 0 && combined.length <= MAX_SEGMENT_CHARS) {
-      released.push(combined);
-      held = "";
-      continue;
-    }
-    if (held.length > 0) {
-      released.push(held);
-    }
-    released.push(piece);
-    held = "";
-  }
-  if (held.length >= SHORT_FRAGMENT_CHARS) {
-    released.push(held);
-  }
-  return released;
-}
-
-function splitSpoken(spoken: string): { complete: string[]; tail: string } {
+function splitSentences(spoken: string): { complete: string[]; tail: string } {
   const complete: string[] = [];
   let start = 0;
   for (let index = 0; index < spoken.length; index += 1) {
@@ -150,7 +123,7 @@ function splitSpoken(spoken: string): { complete: string[]; tail: string } {
 
 function boundary(text: string, index: number): boolean {
   const mark = text[index];
-  if (mark === "." && digit(text[index - 1]) && (digit(text[index + 1]) || index === text.length - 1)) {
+  if ((mark === "." || mark === ",") && digit(text[index - 1]) && (digit(text[index + 1]) || (mark === "." && index === text.length - 1))) {
     return false;
   }
   const next = text[index + 1];
