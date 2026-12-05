@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SpeechSegmenter } from "./speech-segmenter";
+import { OPENING_HOLD_MS, OPENING_SHORT_CHARS, SpeechSegmenter } from "./speech-segmenter";
 
 const PARAGRAPH = [
   "Dr. Eva lives in the U.S. and the total is 3.14 today.",
@@ -81,5 +81,39 @@ describe("simulated speech schedule", () => {
     expect(clock.underruns).toBe(0);
     expect(clock.gaps).toBe(0);
     expect(clock.startupMs).toBe(waiting.startupMs);
+  });
+
+  it("explains a short opening pause as a late buffer, not as edge silence", () => {
+    const measured = [
+      { chars: 54, synthMs: 1109, audioMs: 4933, leadMs: 93, tailMs: 140 },
+      { chars: 50, synthMs: 687, audioMs: 2691, leadMs: 86, tailMs: 281 },
+      { chars: 53, synthMs: 831, audioMs: 3170, leadMs: 41, tailMs: 284 },
+    ];
+    const played = measured.map((row) => {
+      const leadCut = row.leadMs > 80 ? row.leadMs - 40 : 0;
+      const tailCut = row.tailMs > 200 ? row.tailMs - 80 : 0;
+      return row.audioMs - leadCut - tailCut;
+    });
+    const msPerChar = played.reduce((sum, audio, index) => sum + audio / measured[index]!.chars, 0) / measured.length;
+    const openerAudioMs = Math.round(msPerChar * "Absolutely.".length);
+    const openerSynthMs = Math.round(openerAudioMs * 0.25);
+    const followSynthMs = Math.round(measured.reduce((sum, row) => sum + row.synthMs, 0) / measured.length);
+    const openerEndsMs = openerSynthMs + openerAudioMs;
+    const followArrivesMs = openerEndsMs;
+    const separateGapMs = followArrivesMs + followSynthMs - openerEndsMs;
+    const keptEdgeMs = 140 + 40;
+    expect(openerAudioMs).toBeGreaterThan(600);
+    expect(openerAudioMs).toBeLessThan(1_000);
+    expect(separateGapMs).toBeGreaterThan(keptEdgeMs);
+    expect(separateGapMs).toBe(followSynthMs);
+    const joinedAtMs = 400;
+    const joinedChars = "Absolutely. I think that's a great idea.".length;
+    const joinedSynthMs = Math.round(msPerChar * joinedChars * 0.25);
+    expect(joinedAtMs + joinedSynthMs).toBeGreaterThan(openerSynthMs);
+    expect(OPENING_HOLD_MS).toBeLessThanOrEqual(openerAudioMs);
+    expect(OPENING_HOLD_MS).toBeGreaterThan(joinedAtMs);
+    expect("Absolutely.".length).toBeLessThanOrEqual(OPENING_SHORT_CHARS);
+    expect("I think that's a great idea.".length).toBeGreaterThan(OPENING_SHORT_CHARS);
+    expect("Yes.".length).toBeLessThanOrEqual(OPENING_SHORT_CHARS);
   });
 });

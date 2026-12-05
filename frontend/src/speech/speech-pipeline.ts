@@ -1,5 +1,5 @@
 import type { TtsResult } from "../../../shared/tts";
-import { SpeechSegmenter, type SpeechSegment } from "../../../shared/speech-segmenter";
+import { OPENING_HOLD_MS, SpeechSegmenter, type SpeechSegment } from "../../../shared/speech-segmenter";
 
 /**
  * At most two spoken segments wait as text, one synthesis is in flight,
@@ -53,6 +53,8 @@ export interface SpeechPipelineDeps {
   live(): boolean;
   onPhase(phase: "preparing" | "speaking" | "idle" | "error", notice: string): void;
   onTimings(title: string): void;
+  /** Optional test clock. Production uses a timer of OPENING_HOLD_MS. */
+  schedule?(delayMs: number, run: () => void): () => void;
 }
 
 interface Tracked extends SpeechSegment {
@@ -73,6 +75,7 @@ export class SpeechPipeline {
   private pumping = false;
   private sawContent = false;
   private activeScheduled = 0;
+  private openingCancel: (() => void) | null = null;
 
   constructor(private readonly deps: SpeechPipelineDeps) {
     this.timings = {
@@ -124,6 +127,7 @@ export class SpeechPipeline {
     if (this.stopped) {
       return;
     }
+    this.clearOpeningHold();
     this.finishedInput = true;
     this.drain(true);
     this.pump();
@@ -134,6 +138,7 @@ export class SpeechPipeline {
       return;
     }
     this.stopped = true;
+    this.clearOpeningHold();
     for (const segment of this.tracked) {
       if (segment.stage === "scheduled") {
         this.activeScheduled = Math.max(0, this.activeScheduled - 1);
@@ -173,6 +178,32 @@ export class SpeechPipeline {
       this.truncated = true;
       this.pauseNotice = SPEECH_TRUNCATED;
     }
+    if (this.segmenter.holdingOpening()) {
+      this.armOpeningHold();
+    } else {
+      this.clearOpeningHold();
+    }
+  }
+
+  private armOpeningHold(): void {
+    if (this.openingCancel || this.stopped || this.finishedInput) {
+      return;
+    }
+    const schedule = this.deps.schedule ?? defaultSchedule;
+    this.openingCancel = schedule(OPENING_HOLD_MS, () => {
+      this.openingCancel = null;
+      if (this.stopped || this.finishedInput) {
+        return;
+      }
+      this.segmenter.releaseOpening();
+      this.drain(false);
+      this.pump();
+    });
+  }
+
+  private clearOpeningHold(): void {
+    this.openingCancel?.();
+    this.openingCancel = null;
   }
 
   private pump(): void {
@@ -392,4 +423,9 @@ export function speechTimingTitle(timings: SpeechTimings): string {
 
 function spokenNotice(timings: SpeechTimings): string {
   return `Spoke in ${(timings.synthesisMs / 1000).toFixed(1)} s · audio ${(timings.audioMs / 1000).toFixed(1)} s.`;
+}
+
+function defaultSchedule(delayMs: number, run: () => void): () => void {
+  const handle = setTimeout(run, delayMs);
+  return () => clearTimeout(handle);
 }

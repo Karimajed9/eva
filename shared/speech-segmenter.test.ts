@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { speakableSegments } from "./spoken-text";
-import { SpeechSegmenter } from "./speech-segmenter";
+import { OPENING_SHORT_CHARS, SpeechSegmenter } from "./speech-segmenter";
 
 const first = "The weather today is bright and clear across the whole valley.";
 const second = "The river stays quiet until the evening wind arrives.";
@@ -26,10 +26,13 @@ describe("incremental speech segments", () => {
     expect(segmenter.pull()).toBe(`${words.join(" ")}.`);
   });
 
-  it("speaks a short finished utterance without waiting for more text", () => {
+  it("holds a one-word reply until generation finishes", () => {
     const segmenter = new SpeechSegmenter();
     segmenter.append("Yes.");
-    expect(segmenter.pull()).toBe("Yes.");
+    expect(segmenter.holdingOpening()).toBe(true);
+    expect(segmenter.pull()).toBeNull();
+    expect(segmenter.pull(true)).toBe("Yes.");
+    expect(segmenter.pull(true)).toBeNull();
   });
 
   it("does not let a bracket hold the rest of the reply", () => {
@@ -40,12 +43,56 @@ describe("incremental speech segments", () => {
     expect(segmenter.pull()).toBeNull();
   });
 
-  it("keeps a short finished utterance and the following sentence in order", () => {
+  it("joins a short opening with the following sentence before either is claimed", () => {
     const segmenter = new SpeechSegmenter();
     segmenter.append("Yes.");
-    expect(segmenter.pull()).toBe("Yes.");
+    expect(segmenter.pull()).toBeNull();
     segmenter.append(` ${first}`);
-    expect(segmenter.pull()).toBe(first);
+    const claim = segmenter.claim();
+    expect(claim?.text).toBe(`Yes. ${first}`);
+    expect(claim?.id).toBe(1);
+    expect(claim?.start).toBe(0);
+    expect(claim?.end).toBe(`Yes. ${first}`.length);
+    expect(segmenter.claim()).toBeNull();
+    expect(segmenter.holdingOpening()).toBe(false);
+  });
+
+  it("releases a short opening once, then speaks the later sentence", () => {
+    const segmenter = new SpeechSegmenter();
+    expect("Absolutely.".length).toBeLessThanOrEqual(OPENING_SHORT_CHARS);
+    segmenter.append("Absolutely.");
+    expect(segmenter.claim()).toBeNull();
+    segmenter.releaseOpening();
+    const opening = segmenter.claim();
+    expect(opening?.text).toBe("Absolutely.");
+    expect(opening?.id).toBe(1);
+    segmenter.append(" I think that's a great idea.");
+    const next = segmenter.claim();
+    expect(next?.text).toBe("I think that's a great idea.");
+    expect(next?.id).toBe(2);
+    if (opening && next) {
+      expect(next.start).toBeGreaterThan(opening.end);
+    }
+    expect(segmenter.claim()).toBeNull();
+  });
+
+  it("speaks a normal opening sentence without waiting", () => {
+    const idea = "I think that's a great idea.";
+    expect(idea.length).toBeGreaterThan(OPENING_SHORT_CHARS);
+    const segmenter = new SpeechSegmenter();
+    segmenter.append(idea);
+    expect(segmenter.holdingOpening()).toBe(false);
+    expect(segmenter.pull()).toBe(idea);
+  });
+
+  it("joins several short openings with the first longer sentence", () => {
+    const segmenter = new SpeechSegmenter();
+    const text = `Oh. Yes. Absolutely. ${first}`;
+    segmenter.append(text);
+    const claim = segmenter.claim();
+    expect(claim?.text).toBe(text);
+    expect(claim?.id).toBe(1);
+    expect(segmenter.claim()).toBeNull();
   });
 
   it("keeps abbreviations, decimals, and chunk boundaries in order", () => {

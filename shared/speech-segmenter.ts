@@ -10,9 +10,24 @@ import {
 const MAX_RAW_CHARS = MAX_SPOKEN_CHARS * 2;
 
 /**
+ * Opening sentences at or under this length are introductory.
+ * "Absolutely." is 11 characters and waits. "I think that's a great idea." is 27 and does not.
+ */
+export const OPENING_SHORT_CHARS = 16;
+
+/**
+ * How long those opening sentences may wait for the next one.
+ * Measured Kokoro clips of about 50 characters are 2.4–4.9 s of audio and take 0.7–1.1 s to synthesize.
+ * An 11-character opener is about 0.7 s of audio after edge trimming, so it ends before the next clip can be ready.
+ * The wait stays inside that opener instead of holding for a full extra synthesis.
+ */
+export const OPENING_HOLD_MS = 700;
+
+/**
  * Turns a growing assistant reply into ordered speech segments.
- * Incomplete markdown, links, and short fragments stay buffered.
- * A finished meaningful sentence is available immediately.
+ * Incomplete markdown and links stay buffered.
+ * A normal finished sentence is available immediately.
+ * A very short opening sentence waits for the next sentence, releaseOpening, or a flush.
  */
 export interface SpeechSegment {
   id: number;
@@ -27,6 +42,7 @@ export class SpeechSegmenter {
   private consumed = "";
   private nextId = 1;
   private blocked = false;
+  private openingReleased = false;
 
   append(chunk: string): void {
     if (chunk.length === 0 || this.blocked) {
@@ -84,12 +100,28 @@ export class SpeechSegmenter {
     return this.blocked;
   }
 
+  /** A short opening sentence is buffered and the next sentence is not ready. */
+  holdingOpening(): boolean {
+    if (this.openingReleased || this.blocked) {
+      return false;
+    }
+    const spoken = this.spoken(false);
+    this.resync(spoken);
+    return this.openingDecision(spoken, false) === "hold";
+  }
+
+  /** Stop waiting. The buffered opening sentences can be claimed on the next pull. */
+  releaseOpening(): void {
+    this.openingReleased = true;
+  }
+
   reset(): void {
     this.raw = "";
     this.cursor = 0;
     this.consumed = "";
     this.nextId = 1;
     this.blocked = false;
+    this.openingReleased = false;
   }
 
   private spoken(flush: boolean): string {
@@ -117,6 +149,13 @@ export class SpeechSegmenter {
   }
 
   private preview(spoken: string, flush: boolean): { text: string; start: number; end: number } | null {
+    const opening = this.openingDecision(spoken, flush);
+    if (opening === "hold") {
+      return null;
+    }
+    if (opening) {
+      return opening;
+    }
     const rest = spoken.slice(this.cursor);
     const planned = flush || this.blocked ? segmentsOfSpoken(rest) : stableSpokenSegments(rest);
     const text = planned.find((part) => part.length > 0);
@@ -131,6 +170,56 @@ export class SpeechSegmenter {
     const start = this.cursor + lead;
     return { text, start, end: start + text.length };
   }
+
+  /**
+   * At the start of a reply, keep a run of very short sentences until a longer one arrives.
+   * Returns the combined span, "hold" while that longer sentence is still missing, or null
+   * when the opening sentence is already long enough to speak.
+   */
+  private openingDecision(spoken: string, flush: boolean): { text: string; start: number; end: number } | "hold" | null {
+    if (flush || this.blocked || this.cursor !== 0) {
+      return null;
+    }
+    const rest = spoken.slice(this.cursor);
+    const trimmed = rest.trimStart();
+    const lead = rest.length - trimmed.length;
+    const sentences = stableSpokenSegments(trimmed);
+    if (sentences.length === 0) {
+      return null;
+    }
+    let shorts = 0;
+    while (shorts < sentences.length && (sentences[shorts]?.length ?? 0) <= OPENING_SHORT_CHARS) {
+      shorts += 1;
+    }
+    if (shorts === 0) {
+      return null;
+    }
+    if (shorts === sentences.length && !this.openingReleased) {
+      return "hold";
+    }
+    const included = sentences.slice(0, shorts < sentences.length ? shorts + 1 : shorts);
+    const endInTrimmed = coverEnd(trimmed, included);
+    if (endInTrimmed < 0) {
+      return null;
+    }
+    const text = trimmed.slice(0, endInTrimmed);
+    const start = this.cursor + lead;
+    return { text, start, end: start + text.length };
+  }
+}
+
+function coverEnd(trimmed: string, parts: string[]): number {
+  let cursor = 0;
+  for (const part of parts) {
+    const slice = trimmed.slice(cursor);
+    const skip = slice.length - slice.trimStart().length;
+    const at = cursor + skip;
+    if (!trimmed.startsWith(part, at)) {
+      return -1;
+    }
+    cursor = at + part.length;
+  }
+  return cursor;
 }
 
 /** Index before an unfinished fence, link, URL, code span, or thinking block. */
