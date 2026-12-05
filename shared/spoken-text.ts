@@ -18,8 +18,23 @@ const ABBREVIATIONS = new Set([
 export const MAX_SPOKEN_CHARS = 4_000;
 export const MAX_SPEECH_SEGMENTS = 80;
 export const MAX_SEGMENT_CHARS = 500;
+/** Fragments shorter than this stay held so they can join a neighbor. */
+export const SHORT_FRAGMENT_CHARS = 40;
 
 export function spokenText(source: string): string {
+  const text = normalizeSpoken(source);
+  if (text.length > MAX_SPOKEN_CHARS) {
+    return text.slice(0, MAX_SPOKEN_CHARS).trim();
+  }
+  return text;
+}
+
+/** True when normalization would drop characters past the spoken-text cap. */
+export function spokenTextExceedsLimit(source: string): boolean {
+  return normalizeSpoken(source).length > MAX_SPOKEN_CHARS;
+}
+
+function normalizeSpoken(source: string): string {
   let text = source.replace(/\r\n/g, "\n");
   text = text.replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, " ");
   text = text.replace(/<\|[^|>]{1,40}\|>/g, " ");
@@ -38,11 +53,7 @@ export function spokenText(source: string): string {
   text = text.replace(/[ \t]+\n/g, "\n");
   text = text.replace(/\n{2,}/g, ". ");
   text = text.replace(/\n/g, " ");
-  text = text.replace(/\s{2,}/g, " ").trim();
-  if (text.length > MAX_SPOKEN_CHARS) {
-    return text.slice(0, MAX_SPOKEN_CHARS).trim();
-  }
-  return text;
+  return text.replace(/\s{2,}/g, " ").trim();
 }
 
 export function speakableSegments(source: string): string[] {
@@ -77,17 +88,45 @@ export function segmentsOfSpoken(spoken: string): string[] {
 }
 
 /**
- * Segments that cannot change when more text arrives.
- * The latest sentence stays held, because a later short sentence may join it.
+ * Complete sentences that can be spoken now.
+ * A meaningful sentence is released as soon as it ends.
+ * A short fragment stays held so it can join the next sentence.
+ * The unfinished tail stays held unless it is already past the segment cap.
  */
 export function stableSpokenSegments(spoken: string): string[] {
   const { complete, tail } = splitSpoken(spoken);
+  const pieces = complete.flatMap(splitLong);
   if (tail.length > MAX_SEGMENT_CHARS) {
-    const pieces = splitLong(tail);
-    const merged = mergeShort([...complete, ...pieces.slice(0, -1)]);
-    return merged.slice(0, -1);
+    const extra = splitLong(tail);
+    pieces.push(...extra.slice(0, -1));
   }
-  return mergeShort(complete).slice(0, -1);
+  return releasable(pieces);
+}
+
+function releasable(pieces: string[]): string[] {
+  const released: string[] = [];
+  let held = "";
+  for (const piece of pieces) {
+    const combined = held.length === 0 ? piece : `${held} ${piece}`;
+    if (piece.length < SHORT_FRAGMENT_CHARS && combined.length <= MAX_SEGMENT_CHARS) {
+      held = combined;
+      continue;
+    }
+    if (held.length > 0 && combined.length <= MAX_SEGMENT_CHARS) {
+      released.push(combined);
+      held = "";
+      continue;
+    }
+    if (held.length > 0) {
+      released.push(held);
+    }
+    released.push(piece);
+    held = "";
+  }
+  if (held.length >= SHORT_FRAGMENT_CHARS) {
+    released.push(held);
+  }
+  return released;
 }
 
 function splitSpoken(spoken: string): { complete: string[]; tail: string } {
@@ -111,7 +150,7 @@ function splitSpoken(spoken: string): { complete: string[]; tail: string } {
 
 function boundary(text: string, index: number): boolean {
   const mark = text[index];
-  if (mark === "." && digit(text[index - 1]) && digit(text[index + 1])) {
+  if (mark === "." && digit(text[index - 1]) && (digit(text[index + 1]) || index === text.length - 1)) {
     return false;
   }
   const next = text[index + 1];
@@ -160,7 +199,7 @@ function mergeShort(parts: string[]): string[] {
   const merged: string[] = [];
   for (const part of parts) {
     const last = merged.at(-1);
-    if (last && (last.length < 40 || part.length < 40) && last.length + 1 + part.length <= MAX_SEGMENT_CHARS) {
+    if (last && (last.length < SHORT_FRAGMENT_CHARS || part.length < SHORT_FRAGMENT_CHARS) && last.length + 1 + part.length <= MAX_SEGMENT_CHARS) {
       merged[merged.length - 1] = `${last} ${part}`;
       continue;
     }

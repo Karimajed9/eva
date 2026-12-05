@@ -1,8 +1,14 @@
 import type { TtsResult } from "../../../shared/tts";
 import { SpeechSegmenter } from "../../../shared/speech-segmenter";
 
-/** Segments waiting to be synthesized. Beyond this, automatic speech stops instead of dropping words. */
-export const SPEECH_QUEUE_LIMIT = 4;
+/**
+ * Text segments pulled ahead of playback.
+ * One synthesis stays in flight, and at most one more segment waits as text.
+ * The rest stays in the segmenter until playback makes room.
+ */
+export const SPEECH_LOOKAHEAD = 2;
+
+export const SPEECH_TRUNCATED = "Automatic speech was truncated. This reply is too long to speak in full.";
 
 export interface SpeechTimings {
   submitMs: number;
@@ -32,7 +38,7 @@ export class SpeechPipeline {
   private readonly pending: string[] = [];
   private readonly timings: SpeechTimings;
   private stopped = false;
-  private paused = false;
+  private truncated = false;
   private pauseNotice: string | null = null;
   private finishedInput = false;
   private pumping = false;
@@ -53,7 +59,7 @@ export class SpeechPipeline {
   }
 
   push(delta: string): void {
-    if (this.stopped || this.paused || delta.length === 0) {
+    if (this.stopped || delta.length === 0) {
       return;
     }
     if (!this.sawContent) {
@@ -70,9 +76,7 @@ export class SpeechPipeline {
       return;
     }
     this.finishedInput = true;
-    if (!this.paused) {
-      this.drain(true);
-    }
+    this.drain(true);
     this.pump();
   }
 
@@ -82,20 +86,18 @@ export class SpeechPipeline {
     }
     this.stopped = true;
     this.pending.length = 0;
+    this.segmenter.reset();
     this.deps.stopPlayback();
     this.deps.cancelSynthesis();
   }
 
   private drain(flush: boolean): void {
-    if (this.paused || this.stopped) {
+    if (this.stopped) {
       return;
     }
-    if (this.segmenter.overLimit()) {
-      this.pauseIntake("Speech paused. This reply is too long to keep speaking.");
-      return;
-    }
-    while (this.pending.length < SPEECH_QUEUE_LIMIT && this.segmenter.ready(flush)) {
-      const next = this.segmenter.pull(flush);
+    const release = flush || this.segmenter.overLimit();
+    while (this.pending.length < SPEECH_LOOKAHEAD && this.segmenter.ready(release)) {
+      const next = this.segmenter.pull(release);
       if (!next) {
         break;
       }
@@ -104,20 +106,10 @@ export class SpeechPipeline {
       }
       this.pending.push(next);
     }
-    if (this.segmenter.ready(flush)) {
-      this.pauseIntake("Speech paused. Playback could not keep up with the reply.");
+    if (!this.truncated && this.segmenter.overLimit()) {
+      this.truncated = true;
+      this.pauseNotice = SPEECH_TRUNCATED;
     }
-  }
-
-  private pauseIntake(notice: string): void {
-    if (this.paused || this.stopped) {
-      return;
-    }
-    this.paused = true;
-    this.finishedInput = true;
-    this.pauseNotice = notice;
-    this.deps.onPhase(this.pending.length > 0 ? "preparing" : "idle", notice);
-    this.publish();
   }
 
   private pump(): void {
@@ -142,6 +134,8 @@ export class SpeechPipeline {
           if (this.finishedInput) {
             this.deps.onPhase("idle", this.pauseNotice ?? spokenNotice(this.timings));
             this.publish();
+          } else if (this.timings.playbackStartMs !== null) {
+            this.deps.onPhase("preparing", this.pauseNotice ?? "Preparing speech on this machine.");
           }
           return;
         }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TtsResult } from "../../../shared/tts";
-import { SPEECH_QUEUE_LIMIT, SpeechPipeline, type SpeechPipelineDeps } from "./speech-pipeline";
+import { SPEECH_LOOKAHEAD, SPEECH_TRUNCATED, SpeechPipeline, type SpeechPipelineDeps } from "./speech-pipeline";
 
 const first = "The weather today is bright and clear across the whole valley.";
 const second = "The river stays quiet until the evening wind arrives.";
@@ -53,7 +53,7 @@ function harness(overrides: Partial<SpeechPipelineDeps> = {}) {
 }
 
 describe("streaming speech pipeline", () => {
-  it("plays the first sentence before the reply is finished", async () => {
+  it("synthesizes the first sentence before a second sentence exists", async () => {
     const played: Uint8Array[] = [];
     const rig = harness({
       async play(audio, onStart) {
@@ -61,14 +61,14 @@ describe("streaming speech pipeline", () => {
         onStart();
       },
     });
-    rig.pipeline.push(`${first} ${second}`);
+    rig.pipeline.push(first);
     await Promise.resolve();
     await Promise.resolve();
     expect(rig.synthesized).toEqual([first]);
     expect(played).toHaveLength(1);
+    rig.pipeline.push(` ${second}`);
     rig.pipeline.finish();
-    await Promise.resolve();
-    await Promise.resolve();
+    await settle();
     expect(rig.synthesized).toEqual([first, second]);
   });
 
@@ -124,20 +124,120 @@ describe("streaming speech pipeline", () => {
     expect(rig.phases.at(-1)).toMatch(/disconnected/i);
   });
 
-  it("pauses instead of queueing an unbounded reply", async () => {
+  it("keeps speaking a reply that is longer than the audio buffer", async () => {
+    let releasePlay: () => void = () => {};
+    const rig = harness({
+      async play(audio, onStart) {
+        rig.played.push(audio);
+        onStart();
+        await new Promise<void>((resolve) => {
+          releasePlay = resolve;
+        });
+      },
+    });
+    const sentences = Array.from({ length: 8 }, (_, index) => (
+      `Sentence number ${index} is long enough to stand alone in the queue today.`
+    ));
+    rig.pipeline.push(sentences.join(" "));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rig.synthesized.length).toBeGreaterThan(0);
+    expect(rig.synthesized.length).toBeLessThanOrEqual(SPEECH_LOOKAHEAD);
+    for (let index = 0; index < sentences.length; index += 1) {
+      releasePlay();
+      await settle();
+    }
+    rig.pipeline.finish();
+    await settle();
+    expect(rig.synthesized).toEqual(sentences);
+    expect(rig.played).toHaveLength(sentences.length);
+    expect(rig.phases.some((phase) => /could not keep up/i.test(phase))).toBe(false);
+  });
+
+  it("does not start a second synthesis while the first is still running", async () => {
+    const waiters: Array<(result: TtsResult) => void> = [];
+    const rig = harness({
+      synthesize: (text) => {
+        rig.synthesized.push(text);
+        return new Promise((resolve) => {
+          waiters.push(resolve);
+        });
+      },
+      async play(audio, onStart) {
+        rig.played.push(audio);
+        onStart();
+      },
+    });
+    const sentences = Array.from({ length: 6 }, (_, index) => (
+      `Sentence number ${index} is long enough to stand alone in the queue today.`
+    ));
+    rig.pipeline.push(sentences.join(" "));
+    await Promise.resolve();
+    expect(rig.synthesized).toEqual([sentences[0]]);
+    waiters[0]?.(ok());
+    await settle();
+    expect(rig.synthesized).toEqual([sentences[0], sentences[1]]);
+    for (let index = 1; index < sentences.length; index += 1) {
+      waiters[index]?.(ok());
+      await settle();
+    }
+    rig.pipeline.finish();
+    await settle();
+    expect(rig.synthesized).toEqual(sentences);
+  });
+
+  it("clears pending text and audio when speech is stopped", async () => {
+    const waiters: Array<(result: TtsResult) => void> = [];
+    const rig = harness({
+      synthesize: (text) => {
+        rig.synthesized.push(text);
+        return new Promise((resolve) => {
+          waiters.push(resolve);
+        });
+      },
+    });
+    const sentences = Array.from({ length: 6 }, (_, index) => (
+      `Sentence number ${index} is long enough to stand alone in the queue today.`
+    ));
+    rig.pipeline.push(sentences.join(" "));
+    await Promise.resolve();
+    expect(rig.synthesized).toHaveLength(1);
+    rig.pipeline.stop();
+    waiters[0]?.(ok());
+    await settle();
+    rig.pipeline.finish();
+    rig.pipeline.push(first);
+    await settle();
+    expect(rig.played).toHaveLength(0);
+    expect(rig.synthesized).toEqual([sentences[0]]);
+  });
+
+  it("finishes the accepted prefix and says when speech is truncated", async () => {
     const rig = harness({
       async play(audio, onStart) {
         rig.played.push(audio);
         onStart();
       },
     });
-    const many = Array.from({ length: SPEECH_QUEUE_LIMIT + 3 }, (_, index) => (
-      `Sentence number ${index} is long enough to stand alone in the queue today.`
-    )).join(" ");
-    rig.pipeline.push(many);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(rig.synthesized.length).toBeLessThanOrEqual(SPEECH_QUEUE_LIMIT);
-    expect(rig.phases.some((phase) => /could not keep up/i.test(phase))).toBe(true);
+    const sentence = "This sentence is long enough to be spoken on its own today.";
+    let built = "";
+    while (built.length <= 4_000) {
+      built += `${sentence} `;
+    }
+    rig.pipeline.push(built);
+    rig.pipeline.push(" This trailing sentence should not be spoken after the limit today.");
+    rig.pipeline.finish();
+    await settle(800);
+    const spoken = rig.synthesized.join(" ");
+    expect(spoken.length).toBeGreaterThan(500);
+    expect(spoken.length).toBeLessThanOrEqual(4_000);
+    expect(spoken).not.toContain("trailing sentence");
+    expect(rig.phases.some((phase) => phase.includes(SPEECH_TRUNCATED))).toBe(true);
   });
 });
+
+async function settle(turns = 40): Promise<void> {
+  for (let index = 0; index < turns; index += 1) {
+    await Promise.resolve();
+  }
+}

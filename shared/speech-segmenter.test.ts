@@ -6,14 +6,24 @@ const first = "The weather today is bright and clear across the whole valley.";
 const second = "The river stays quiet until the evening wind arrives.";
 
 describe("incremental speech segments", () => {
-  it("holds a sentence until the next one proves it will not be rewritten", () => {
+  it("speaks a finished sentence before the next one arrives", () => {
     const segmenter = new SpeechSegmenter();
     segmenter.append(first);
-    expect(segmenter.pull()).toBeNull();
-    segmenter.append(` ${second}`);
     expect(segmenter.pull()).toBe(first);
     expect(segmenter.pull()).toBeNull();
-    expect(segmenter.pull(true)).toBe(second);
+    segmenter.append(` ${second}`);
+    expect(segmenter.pull()).toBe(second);
+  });
+
+  it("holds a short fragment until it can join a sentence", () => {
+    const segmenter = new SpeechSegmenter();
+    segmenter.append("Yes.");
+    expect(segmenter.pull()).toBeNull();
+    segmenter.append(` ${first}`);
+    expect(segmenter.pull()).toBe(`Yes. ${first}`);
+    const flushed = new SpeechSegmenter();
+    flushed.append("Yes.");
+    expect(flushed.pull(true)).toBe("Yes.");
   });
 
   it("keeps abbreviations, decimals, and chunk boundaries in order", () => {
@@ -22,10 +32,18 @@ describe("incremental speech segments", () => {
     segmenter.append("Dr");
     segmenter.append(". Eva lives in the U.S. and the total is ");
     expect(segmenter.pull()).toBeNull();
-    segmenter.append("3.14 today. ");
+    segmenter.append("3.");
+    expect(segmenter.pull()).toBeNull();
+    segmenter.append("14 today. ");
+    const spoken: string[] = [];
+    const opened = segmenter.pull();
+    expect(opened).toContain("3.14");
+    expect(opened).toContain("Dr. Eva");
+    if (opened) {
+      spoken.push(opened);
+    }
     expect(segmenter.pull()).toBeNull();
     segmenter.append("Please continue with this longer explanation today.");
-    const spoken: string[] = [];
     let next = segmenter.pull(true);
     while (next) {
       spoken.push(next);
@@ -51,6 +69,15 @@ describe("incremental speech segments", () => {
     const aloud = [hidden.pull(), hidden.pull(true)].filter((part) => part !== null).join(" ");
     expect(aloud).not.toContain("hidden plan");
     expect(aloud).toContain("weather");
+    const split = new SpeechSegmenter();
+    split.append(`${first} <thi`);
+    expect(split.pull()).toBe(first);
+    split.append(`nk>secret plan</think> ${second}`);
+    const across = [split.pull(), split.pull(true)].filter((part) => part !== null).join(" ");
+    expect(across).toContain("river");
+    expect(across).not.toContain("secret");
+    expect(across).not.toContain("<thi");
+    expect(across).not.toContain("nk>");
   });
 
   it("flushes the same words as a completed reply", () => {
@@ -73,5 +100,28 @@ describe("incremental speech segments", () => {
     expect(spoken.join(" ")).toBe(speakableSegments(full).join(" "));
     expect(spoken.join(" ")).not.toContain("https://");
     expect(spoken.join(" ")).toContain("eva");
+  });
+
+  it("keeps the accepted prefix when the reply passes the spoken limit", () => {
+    const sentence = "This sentence is long enough to be spoken on its own today.";
+    const segmenter = new SpeechSegmenter();
+    let built = "";
+    while (built.length <= 4_000) {
+      built += `${sentence} `;
+      segmenter.append(`${sentence} `);
+    }
+    expect(segmenter.overLimit()).toBe(true);
+    const spoken: string[] = [];
+    let next = segmenter.pull(true);
+    while (next) {
+      spoken.push(next);
+      next = segmenter.pull(true);
+    }
+    const joined = spoken.join(" ");
+    expect(joined.length).toBeGreaterThan(500);
+    expect(joined.length).toBeLessThanOrEqual(4_000);
+    expect(joined).toContain("spoken on its own");
+    segmenter.append("This trailing sentence should not be spoken after the limit today.");
+    expect(segmenter.pull(true)).toBeNull();
   });
 });

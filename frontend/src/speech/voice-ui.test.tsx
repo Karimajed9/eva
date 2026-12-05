@@ -210,7 +210,6 @@ describe("local speech playback", () => {
         });
         queueMicrotask(() => {
           gate.emit({ type: "delta", seq: 1, text: `${first} ` });
-          gate.emit({ type: "delta", seq: 2, text: second });
         });
       }),
     };
@@ -231,6 +230,7 @@ describe("local speech playback", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(tracker.spoken.some((item) => item.text.includes("weather"))).toBe(true));
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    gate.emit({ type: "delta", seq: 2, text: second });
     const spokenBeforeStop = tracker.spoken.length;
     fireEvent.click(screen.getByRole("button", { name: "Stop speaking" }));
     expect(await screen.findByText(/speech stopped/i)).toBeInTheDocument();

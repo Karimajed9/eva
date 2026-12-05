@@ -2,12 +2,17 @@ import {
   MAX_SPOKEN_CHARS,
   segmentsOfSpoken,
   spokenText,
+  spokenTextExceedsLimit,
   stableSpokenSegments,
 } from "./spoken-text";
 
+/** Raw buffer cap. Spoken text is already capped; this bounds markdown and unfinished constructs. */
+const MAX_RAW_CHARS = MAX_SPOKEN_CHARS * 2;
+
 /**
  * Turns a growing assistant reply into ordered speech segments.
- * Incomplete markdown, links, and the latest sentence stay buffered.
+ * Incomplete markdown, links, and short fragments stay buffered.
+ * A finished meaningful sentence is available immediately.
  */
 export class SpeechSegmenter {
   private raw = "";
@@ -18,10 +23,22 @@ export class SpeechSegmenter {
     if (chunk.length === 0 || this.blocked) {
       return;
     }
-    this.raw += chunk;
+    const room = MAX_RAW_CHARS - this.raw.length;
+    if (room <= 0) {
+      this.blocked = true;
+      return;
+    }
+    this.raw += chunk.slice(0, room);
+    const closed = this.raw.slice(0, closedEnd(this.raw));
+    if (this.raw.length >= MAX_RAW_CHARS || spokenTextExceedsLimit(closed)) {
+      this.blocked = true;
+      if (spokenTextExceedsLimit(closed)) {
+        this.raw = closed;
+      }
+    }
   }
 
-  /** One segment. Pass true after generation completes so the held sentence is included. */
+  /** One segment. Pass true after generation completes so a held fragment is included. */
   pull(flush = false): string | null {
     return this.take(flush);
   }
@@ -30,7 +47,7 @@ export class SpeechSegmenter {
     return this.fresh(flush).length > 0;
   }
 
-  /** The reply is too long to keep speaking without cutting words. */
+  /** Accepted speech hit the spoken-text cap. Further appends are ignored. */
   overLimit(): boolean {
     return this.blocked;
   }
@@ -51,16 +68,14 @@ export class SpeechSegmenter {
   }
 
   private fresh(flush: boolean): string[] {
-    if (this.blocked) {
-      return [];
-    }
-    const source = flush ? closeMarkdown(this.raw) : this.raw.slice(0, closedEnd(this.raw));
-    const spoken = spokenText(source);
-    if (spoken.length >= MAX_SPOKEN_CHARS && source.trim().length > spoken.length) {
+    const closed = this.raw.slice(0, closedEnd(this.raw));
+    if (!this.blocked && spokenTextExceedsLimit(closed)) {
       this.blocked = true;
-      return [];
+      this.raw = closed;
     }
-    const planned = flush ? segmentsOfSpoken(spoken) : stableSpokenSegments(spoken);
+    const source = flush || this.blocked ? closeMarkdown(this.raw) : closed;
+    const spoken = spokenText(source);
+    const planned = flush || this.blocked ? segmentsOfSpoken(spoken) : stableSpokenSegments(spoken);
     return unsounded(planned, this.spokenEmitted);
   }
 }
@@ -126,6 +141,9 @@ export function closedEnd(raw: string): number {
       index = end;
       continue;
     }
+    if (raw[index] === "<" && incompleteThink(raw, index)) {
+      return index;
+    }
     if (raw[index] === "[") {
       const close = linkEnd(raw, index);
       if (close < 0) {
@@ -145,6 +163,14 @@ export function closedEnd(raw: string): number {
     index += 1;
   }
   return raw.length;
+}
+
+function incompleteThink(raw: string, index: number): boolean {
+  const rest = raw.slice(index);
+  if (rest.includes(">")) {
+    return false;
+  }
+  return /^<\/?t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?)?)?$/i.test(rest);
 }
 
 function thinkAt(raw: string, index: number): number {
