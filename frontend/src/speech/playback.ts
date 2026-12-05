@@ -7,7 +7,13 @@ export type SinkResult = "applied" | "unsupported" | "failed";
 
 export interface SpeechPlayer {
   /** Decode and schedule. Resolves when the buffer is on the timeline, not when it ends. */
-  play(wav: Uint8Array, volume: number, onLevel: (level: number) => void, onStart: (underrunMs?: number) => void): Promise<void>;
+  play(
+    wav: Uint8Array,
+    volume: number,
+    onLevel: (level: number) => void,
+    onStart: (underrunMs?: number) => void,
+    onEnded?: () => void,
+  ): Promise<void>;
   /** Resolves when every scheduled buffer has ended. */
   whenDrained(): Promise<void>;
   setVolume(volume: number): void;
@@ -151,7 +157,7 @@ export function createSpeechPlayer(): SpeechPlayer {
         drainWaiters.push(resolve);
       });
     },
-    async play(wav, volume, onLevel, onStart) {
+    async play(wav, volume, onLevel, onStart, onEnded) {
       level = volume;
       stopped = false;
       const settled = await whenAudioRouteReady();
@@ -220,7 +226,12 @@ export function createSpeechPlayer(): SpeechPlayer {
       node.start(startAt);
       timeline = startAt + duration;
       sources.add(node);
+      let ended = false;
       node.onended = () => {
+        if (ended) {
+          return;
+        }
+        ended = true;
         node.disconnect();
         sources.delete(node);
         if (sources.size === 0) {
@@ -228,6 +239,7 @@ export function createSpeechPlayer(): SpeechPlayer {
           onLevel(0);
           notifyDrain();
         }
+        onEnded?.();
       };
       if (!metering) {
         metering = true;

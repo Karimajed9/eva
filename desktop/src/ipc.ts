@@ -150,6 +150,12 @@ export function registerIpc(manager: BackendManager, options: IpcOptions): void 
     return { ok: true as const, status: "CANCELLED" };
   });
 
+  ipcMain.handle(IpcChannel.warmTts, async (event) => {
+    assertTrustedSender(event, options);
+    await manager.core("POST", "/api/tts/warmup");
+    return { ok: true as const };
+  });
+
   ipcMain.handle(IpcChannel.getTtsPreferences, async (event) => {
     assertTrustedSender(event, options);
     return readTtsPreferences(options.ttsPreferencesPath);

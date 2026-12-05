@@ -74,6 +74,39 @@ export function useVoice(
 
   useEffect(() => {
     const api = window.eva;
+    if (!api || coreState !== "up" || preferences.playback === "off" || !api.warmTts) {
+      return;
+    }
+    let live = true;
+    const marked = { current: false };
+    void api.warmTts().catch(() => {});
+    const timer = setInterval(() => {
+      void api.getTtsStatus().then((status) => {
+        if (!live || !("available" in status)) {
+          return;
+        }
+        if (!status.available || status.loadMs != null) {
+          clearInterval(timer);
+          if (marked.current && phaseRef.current === "idle") {
+            marked.current = false;
+            setNotice("");
+          }
+          return;
+        }
+        if (phaseRef.current === "idle" && !marked.current) {
+          marked.current = true;
+          setNotice("Speech engine is loading.");
+        }
+      }).catch(() => {});
+    }, 400);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [coreState, preferences.playback]);
+
+  useEffect(() => {
+    const api = window.eva;
     if (!api) {
       return;
     }
@@ -106,6 +139,8 @@ export function useVoice(
 
   useEffect(() => () => {
     generation.current += 1;
+    stream.current?.stop();
+    stream.current = null;
     player.current?.close();
     void window.eva?.cancelTts();
   }, []);
@@ -277,8 +312,9 @@ export function useVoice(
     return new SpeechPipeline({
       now: () => performance.now(),
       origin: performance.now(),
+      generation: epoch,
       live: () => generation.current === epoch && !suppressed.current,
-      async synthesize(text) {
+      async synthesize(segment) {
         const settled = await whenAudioRouteReady();
         if (generation.current !== epoch || suppressed.current) {
           return { ok: false, code: "cancelled", detail: "Speech stopped." };
@@ -293,9 +329,9 @@ export function useVoice(
         if (!api || coreState !== "up") {
           return { ok: false, code: "unavailable", detail: "The local core is not running." };
         }
-        return request(api, text, preferencesRef.current);
+        return request(api, segment.text, preferencesRef.current);
       },
-      async play(audio, onStart) {
+      async play(audio, onStart, onEnded) {
         if (generation.current !== epoch || suppressed.current) {
           return;
         }
@@ -304,7 +340,7 @@ export function useVoice(
         }
         const last = conversation.messages.length - 1;
         setActiveIndex(last >= 0 ? last : null);
-        await audioPlayer().play(audio, preferencesRef.current.volume, setLevel, onStart);
+        await audioPlayer().play(audio, preferencesRef.current.volume, setLevel, onStart, onEnded);
       },
       drained: () => audioPlayer().whenDrained(),
       stopPlayback: () => player.current?.stop(),

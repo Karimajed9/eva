@@ -47,6 +47,13 @@ class TtsApiTest {
     }
 
     @Test
+    void warmupIsAcceptedAndDoesNotRequireASentence() throws Exception {
+        mockMvc.perform(post("/api/tts/warmup").headers(desktopHeaders()))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.status").value("WARMING"));
+    }
+
+    @Test
     void cancelIsALoopbackPost() throws Exception {
         mockMvc.perform(post("/api/tts/cancel").headers(desktopHeaders()))
                 .andExpect(status().isOk())

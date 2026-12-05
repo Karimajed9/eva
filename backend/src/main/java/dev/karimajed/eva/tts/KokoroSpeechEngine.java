@@ -38,6 +38,13 @@ public class KokoroSpeechEngine implements TextToSpeechEngine, DisposableBean {
         return worker == null ? null : worker.loadMs();
     }
 
+    /** Loads the resident worker without synthesizing or playing audio. */
+    public void warmUp() {
+        if (worker != null) {
+            worker.warmUp();
+        }
+    }
+
     public int launches() {
         return worker == null ? 0 : worker.launches();
     }

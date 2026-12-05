@@ -18,6 +18,7 @@ export const IpcChannel = {
   getTts: "eva:tts:get",
   synthesizeSpeech: "eva:tts:synthesize",
   cancelTts: "eva:tts:cancel",
+  warmTts: "eva:tts:warm",
   getTtsPreferences: "eva:tts:get-preferences",
   saveTtsPreferences: "eva:tts:save-preferences",
   getAudioDevicePreferences: "eva:audio:get-device-preferences",

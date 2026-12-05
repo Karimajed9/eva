@@ -1,14 +1,15 @@
 import type { TtsResult } from "../../../shared/tts";
-import { SpeechSegmenter } from "../../../shared/speech-segmenter";
+import { SpeechSegmenter, type SpeechSegment } from "../../../shared/speech-segmenter";
 
 /**
- * Text segments pulled ahead of playback.
- * One synthesis stays in flight, and at most one more segment waits as text.
- * The rest stays in the segmenter until playback makes room.
+ * At most two spoken segments wait as text, one synthesis is in flight,
+ * and at most two audio buffers are scheduled ahead of the one the clock is playing.
  */
 export const SPEECH_LOOKAHEAD = 2;
 
 export const SPEECH_TRUNCATED = "Automatic speech was truncated. This reply is too long to speak in full.";
+
+export type SegmentStage = "pending" | "synthesizing" | "ready" | "scheduled" | "completed" | "cancelled" | "failed";
 
 export interface SpeechTimings {
   submitMs: number;
@@ -22,13 +23,30 @@ export interface SpeechTimings {
   loadMs: number | null;
   firstSynthSubmitMs: number | null;
   maxPending: number;
+  generation: number;
+  segments: number;
+  synthesized: number;
+  scheduled: number;
+  completed: number;
+  maxScheduled: number;
+}
+
+/** Metadata only. The spoken text is not included. */
+export interface SegmentTrace {
+  generation: number;
+  id: number;
+  start: number;
+  end: number;
+  chars: number;
+  stage: SegmentStage;
 }
 
 export interface SpeechPipelineDeps {
   now(): number;
   origin: number;
-  synthesize(text: string): Promise<TtsResult>;
-  play(audio: Uint8Array, onStart: (underrunMs?: number) => void): Promise<void>;
+  generation: number;
+  synthesize(segment: SpeechSegment): Promise<TtsResult>;
+  play(audio: Uint8Array, onStart: (underrunMs?: number) => void, onEnded?: () => void): Promise<void>;
   drained?: () => Promise<void>;
   stopPlayback(): void;
   cancelSynthesis(): void;
@@ -37,9 +55,16 @@ export interface SpeechPipelineDeps {
   onTimings(title: string): void;
 }
 
+interface Tracked extends SpeechSegment {
+  stage: SegmentStage;
+}
+
 export class SpeechPipeline {
   private readonly segmenter = new SpeechSegmenter();
-  private readonly pending: string[] = [];
+  private readonly pending: Tracked[] = [];
+  private readonly tracked: Tracked[] = [];
+  private readonly claimed = new Set<number>();
+  private readonly slotWaiters: Array<() => void> = [];
   private readonly timings: SpeechTimings;
   private stopped = false;
   private truncated = false;
@@ -47,6 +72,7 @@ export class SpeechPipeline {
   private finishedInput = false;
   private pumping = false;
   private sawContent = false;
+  private activeScheduled = 0;
 
   constructor(private readonly deps: SpeechPipelineDeps) {
     this.timings = {
@@ -61,7 +87,24 @@ export class SpeechPipeline {
       loadMs: null,
       firstSynthSubmitMs: null,
       maxPending: 0,
+      generation: deps.generation,
+      segments: 0,
+      synthesized: 0,
+      scheduled: 0,
+      completed: 0,
+      maxScheduled: 0,
     };
+  }
+
+  trace(): SegmentTrace[] {
+    return this.tracked.map((segment) => ({
+      generation: this.deps.generation,
+      id: segment.id,
+      start: segment.start,
+      end: segment.end,
+      chars: segment.text.length,
+      stage: segment.stage,
+    }));
   }
 
   push(delta: string): void {
@@ -91,7 +134,16 @@ export class SpeechPipeline {
       return;
     }
     this.stopped = true;
+    for (const segment of this.tracked) {
+      if (segment.stage === "scheduled") {
+        this.activeScheduled = Math.max(0, this.activeScheduled - 1);
+      }
+      if (segment.stage !== "completed" && segment.stage !== "failed") {
+        segment.stage = "cancelled";
+      }
+    }
     this.pending.length = 0;
+    this.wakeSlots();
     this.segmenter.reset();
     this.deps.stopPlayback();
     this.deps.cancelSynthesis();
@@ -103,15 +155,19 @@ export class SpeechPipeline {
     }
     const release = flush || this.segmenter.overLimit();
     while (this.pending.length < SPEECH_LOOKAHEAD && this.segmenter.ready(release)) {
-      const next = this.segmenter.pull(release);
-      if (!next) {
+      const next = this.segmenter.claim(release);
+      if (!next || this.claimed.has(next.id)) {
         break;
       }
+      this.claimed.add(next.id);
+      const tracked: Tracked = { ...next, stage: "pending" };
+      this.tracked.push(tracked);
+      this.pending.push(tracked);
+      this.timings.segments += 1;
+      this.timings.maxPending = Math.max(this.timings.maxPending, this.pending.length);
       if (this.timings.firstSegmentMs === null) {
         this.timings.firstSegmentMs = Math.round(this.deps.now() - this.deps.origin);
       }
-      this.pending.push(next);
-      this.timings.maxPending = Math.max(this.timings.maxPending, this.pending.length);
     }
     if (!this.truncated && this.segmenter.overLimit()) {
       this.truncated = true;
@@ -126,18 +182,18 @@ export class SpeechPipeline {
     this.pumping = true;
     void this.run().finally(() => {
       this.pumping = false;
-      if (!this.stopped && this.pending.length > 0) {
+      if (!this.stopped && this.deps.live() && this.pending.length > 0) {
         this.pump();
       }
     });
   }
 
   private async run(): Promise<void> {
-    let ahead: Promise<TtsResult> | null = null;
+    let ahead: { segment: Tracked; result: Promise<TtsResult> } | null = null;
     while (!this.stopped && this.deps.live()) {
       if (!ahead) {
-        const text = this.pending.shift();
-        if (!text) {
+        const segment = this.pending.shift();
+        if (!segment) {
           if (this.finishedInput) {
             if (this.deps.drained) {
               await this.deps.drained();
@@ -152,18 +208,26 @@ export class SpeechPipeline {
           }
           return;
         }
+        if (segment.stage !== "pending") {
+          continue;
+        }
+        segment.stage = "synthesizing";
+        this.timings.synthesized += 1;
         this.deps.onPhase("preparing", this.pauseNotice ?? "Preparing speech on this machine.");
         if (this.timings.firstSynthSubmitMs === null) {
           this.timings.firstSynthSubmitMs = Math.round(this.deps.now() - this.deps.origin);
         }
-        ahead = this.deps.synthesize(text);
+        ahead = { segment, result: this.deps.synthesize(segment) };
       }
-      const result = await ahead;
+      const current = ahead;
       ahead = null;
-      if (this.stopped || !this.deps.live()) {
+      const result = await current.result;
+      if (this.stopped || !this.deps.live() || current.segment.stage !== "synthesizing") {
+        this.finishSegment(current.segment, "cancelled");
         return;
       }
       if (!result.ok) {
+        this.finishSegment(current.segment, result.code === "cancelled" ? "cancelled" : "failed");
         if (result.code === "cancelled") {
           return;
         }
@@ -174,27 +238,29 @@ export class SpeechPipeline {
       this.timings.synthesisMs += result.elapsedMs;
       this.timings.audioMs += result.audioMs;
       this.timings.loadMs = result.loadMs ?? this.timings.loadMs;
+      current.segment.stage = "ready";
       const next = this.pending.shift();
-      if (next) {
-        ahead = this.deps.synthesize(next);
+      if (next && next.stage === "pending") {
+        next.stage = "synthesizing";
+        this.timings.synthesized += 1;
+        ahead = { segment: next, result: this.deps.synthesize(next) };
       }
       this.drain(this.finishedInput);
+      if (!(await this.acquireSlot())) {
+        this.finishSegment(current.segment, "cancelled");
+        return;
+      }
+      if (this.stopped || !this.deps.live() || current.segment.stage !== "ready") {
+        return;
+      }
       this.deps.onPhase("speaking", this.pauseNotice ?? "Speaking.");
       try {
-        await this.deps.play(result.audio, (underrunMs = 0) => {
-          if (underrunMs > 15) {
-            this.timings.gapMs += underrunMs;
-            this.timings.underruns += 1;
-          }
-          if (this.timings.playbackStartMs === null) {
-            this.timings.playbackStartMs = Math.round(this.deps.now() - this.deps.origin);
-            this.publish();
-          }
-        });
+        await this.schedule(current.segment, result.audio);
       } catch (error) {
         if (this.stopped || !this.deps.live()) {
           return;
         }
+        this.finishSegment(current.segment, "failed");
         this.stopped = true;
         this.deps.onPhase("error", error instanceof Error && error.message.length > 0 ? error.message : "Local speech failed.");
         return;
@@ -203,6 +269,85 @@ export class SpeechPipeline {
         return;
       }
       this.drain(this.finishedInput);
+    }
+  }
+
+  private async acquireSlot(): Promise<boolean> {
+    while (this.activeScheduled >= SPEECH_LOOKAHEAD) {
+      if (this.stopped || !this.deps.live()) {
+        return false;
+      }
+      await new Promise<void>((resolve) => {
+        this.slotWaiters.push(resolve);
+      });
+    }
+    return !this.stopped && this.deps.live();
+  }
+
+  private async schedule(segment: Tracked, audio: Uint8Array): Promise<void> {
+    segment.stage = "scheduled";
+    this.activeScheduled += 1;
+    this.timings.scheduled += 1;
+    this.timings.maxScheduled = Math.max(this.timings.maxScheduled, this.activeScheduled);
+    this.publish();
+    let ended = false;
+    const finish = () => {
+      if (ended) {
+        return;
+      }
+      ended = true;
+      this.noteEnded(segment);
+    };
+    try {
+      await this.deps.play(audio, (underrunMs = 0) => {
+        if (underrunMs > 15) {
+          this.timings.gapMs += underrunMs;
+          this.timings.underruns += 1;
+        }
+        if (this.timings.playbackStartMs === null) {
+          this.timings.playbackStartMs = Math.round(this.deps.now() - this.deps.origin);
+          this.publish();
+        }
+      }, finish);
+    } catch (error) {
+      if (!ended) {
+        ended = true;
+        if (segment.stage === "scheduled") {
+          this.activeScheduled = Math.max(0, this.activeScheduled - 1);
+          segment.stage = "failed";
+          this.wakeSlots();
+        }
+      }
+      throw error;
+    }
+  }
+
+  private noteEnded(segment: Tracked): void {
+    if (segment.stage !== "scheduled") {
+      return;
+    }
+    segment.stage = "completed";
+    this.timings.completed += 1;
+    this.activeScheduled = Math.max(0, this.activeScheduled - 1);
+    this.publish();
+    this.wakeSlots();
+  }
+
+  private finishSegment(segment: Tracked, stage: "cancelled" | "failed"): void {
+    if (segment.stage === "completed" || segment.stage === "cancelled" || segment.stage === "failed") {
+      return;
+    }
+    if (segment.stage === "scheduled") {
+      this.activeScheduled = Math.max(0, this.activeScheduled - 1);
+      this.wakeSlots();
+    }
+    segment.stage = stage;
+  }
+
+  private wakeSlots(): void {
+    const waiters = this.slotWaiters.splice(0);
+    for (const waiter of waiters) {
+      waiter();
     }
   }
 
@@ -215,7 +360,7 @@ export function speechTimingTitle(timings: SpeechTimings): string {
   const load = timings.loadMs === null || timings.loadMs === 0
     ? "model already loaded"
     : `model load ${(timings.loadMs / 1000).toFixed(1)} s`;
-  const parts = [load];
+  const parts = [load, `gen ${timings.generation}`];
   if (timings.firstContentMs !== null && timings.firstSegmentMs !== null) {
     parts.push(`first phrase ${((timings.firstSegmentMs - timings.firstContentMs) / 1000).toFixed(1)} s`);
   }
@@ -238,6 +383,10 @@ export function speechTimingTitle(timings: SpeechTimings): string {
   if (timings.underruns > 0) {
     parts.push(`underruns ${timings.underruns}`);
   }
+  parts.push(`segments ${timings.segments}`);
+  parts.push(`synth ${timings.synthesized}`);
+  parts.push(`scheduled ${timings.scheduled}`);
+  parts.push(`done ${timings.completed}`);
   return parts.join(" · ");
 }
 

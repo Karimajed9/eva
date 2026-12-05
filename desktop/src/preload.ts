@@ -184,6 +184,9 @@ const eva = {
   async cancelTts(): Promise<void> {
     await ipcRenderer.invoke(IpcChannel.cancelTts);
   },
+  async warmTts(): Promise<void> {
+    await ipcRenderer.invoke(IpcChannel.warmTts);
+  },
   async getAudioDevicePreferences(): Promise<AudioDevicePreferences> {
     return parseAudioDevicePreferences(await ipcRenderer.invoke(IpcChannel.getAudioDevicePreferences))
       ?? { ...defaultAudioDevicePreferences };

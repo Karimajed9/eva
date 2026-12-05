@@ -14,9 +14,18 @@ const MAX_RAW_CHARS = MAX_SPOKEN_CHARS * 2;
  * Incomplete markdown, links, and short fragments stay buffered.
  * A finished meaningful sentence is available immediately.
  */
+export interface SpeechSegment {
+  id: number;
+  text: string;
+  start: number;
+  end: number;
+}
+
 export class SpeechSegmenter {
   private raw = "";
-  private spokenEmitted = "";
+  private cursor = 0;
+  private consumed = "";
+  private nextId = 1;
   private blocked = false;
 
   append(chunk: string): void {
@@ -40,11 +49,34 @@ export class SpeechSegmenter {
 
   /** One segment. Pass true after generation completes so a held fragment is included. */
   pull(flush = false): string | null {
-    return this.take(flush);
+    return this.claim(flush)?.text ?? null;
+  }
+
+  /**
+   * Claims the next unspoken span. The id increases by one each claim.
+   * The cursor only moves forward, so a span cannot be claimed twice.
+   */
+  claim(flush = false): SpeechSegment | null {
+    const spoken = this.spoken(flush);
+    this.resync(spoken);
+    const next = this.preview(spoken, flush);
+    if (!next) {
+      return null;
+    }
+    this.cursor = next.end;
+    if (spoken[this.cursor] === " ") {
+      this.cursor += 1;
+    }
+    this.consumed = spoken.slice(0, this.cursor);
+    const id = this.nextId;
+    this.nextId += 1;
+    return { id, text: next.text, start: next.start, end: next.end };
   }
 
   ready(flush = false): boolean {
-    return this.fresh(flush).length > 0;
+    const spoken = this.spoken(flush);
+    this.resync(spoken);
+    return this.preview(spoken, flush) !== null;
   }
 
   /** Accepted speech hit the spoken-text cap. Further appends are ignored. */
@@ -54,59 +86,51 @@ export class SpeechSegmenter {
 
   reset(): void {
     this.raw = "";
-    this.spokenEmitted = "";
+    this.cursor = 0;
+    this.consumed = "";
+    this.nextId = 1;
     this.blocked = false;
   }
 
-  private take(flush: boolean): string | null {
-    const next = this.fresh(flush)[0];
-    if (!next) {
-      return null;
-    }
-    this.spokenEmitted = this.spokenEmitted.length === 0 ? next : `${this.spokenEmitted} ${next}`;
-    return next;
-  }
-
-  private fresh(flush: boolean): string[] {
+  private spoken(flush: boolean): string {
     const closed = this.raw.slice(0, closedEnd(this.raw));
     if (!this.blocked && spokenTextExceedsLimit(closed)) {
       this.blocked = true;
       this.raw = closed;
     }
     const source = flush || this.blocked ? closeMarkdown(this.raw) : closed;
-    const spoken = spokenText(source);
-    const planned = flush || this.blocked ? segmentsOfSpoken(spoken) : stableSpokenSegments(spoken);
-    return unsounded(planned, this.spokenEmitted);
+    return spokenText(source);
   }
-}
 
-function unsounded(planned: string[], emitted: string): string[] {
-  if (emitted.length === 0) {
-    return planned;
+  /** If earlier characters change, keep only the still-matching prefix. Never rewind to replay a finished span. */
+  private resync(spoken: string): void {
+    const limit = Math.min(this.cursor, spoken.length, this.consumed.length);
+    let index = 0;
+    while (index < limit && spoken[index] === this.consumed[index]) {
+      index += 1;
+    }
+    if (index === this.cursor) {
+      return;
+    }
+    this.cursor = index;
+    this.consumed = spoken.slice(0, index);
   }
-  let consumed = emitted;
-  const fresh: string[] = [];
-  for (const segment of planned) {
-    if (consumed.length === 0) {
-      fresh.push(segment);
-      continue;
+
+  private preview(spoken: string, flush: boolean): { text: string; start: number; end: number } | null {
+    const rest = spoken.slice(this.cursor);
+    const planned = flush || this.blocked ? segmentsOfSpoken(rest) : stableSpokenSegments(rest);
+    const text = planned.find((part) => part.length > 0);
+    if (!text) {
+      return null;
     }
-    if (consumed === segment || consumed.startsWith(`${segment} `)) {
-      consumed = consumed.slice(segment.length).replace(/^ /, "");
-      continue;
+    const trimmed = rest.trimStart();
+    const lead = rest.length - trimmed.length;
+    if (!trimmed.startsWith(text)) {
+      return null;
     }
-    if (segment.startsWith(consumed)) {
-      const extra = segment.slice(consumed.length).trim();
-      consumed = "";
-      if (extra.length > 0) {
-        fresh.push(extra);
-      }
-      continue;
-    }
-    fresh.push(segment);
-    consumed = "";
+    const start = this.cursor + lead;
+    return { text, start, end: start + text.length };
   }
-  return fresh;
 }
 
 /** Index before an unfinished fence, link, URL, code span, or thinking block. */

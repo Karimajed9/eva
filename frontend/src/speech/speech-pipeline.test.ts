@@ -18,17 +18,19 @@ function harness(overrides: Partial<SpeechPipelineDeps> = {}) {
   const deps: SpeechPipelineDeps = {
     now: () => 1_000,
     origin: 0,
+    generation: 1,
     live: () => live,
-    async synthesize(text) {
-      synthesized.push(text);
+    async synthesize(segment) {
+      synthesized.push(segment.text);
       return ok();
     },
-    async play(audio, onStart) {
+    async play(audio, onStart, onEnded) {
       played.push(audio);
       onStart();
       await new Promise<void>((resolve) => {
         releasePlay = resolve;
       });
+      onEnded?.();
     },
     stopPlayback() {
       releasePlay();
@@ -56,9 +58,10 @@ describe("streaming speech pipeline", () => {
   it("synthesizes the first sentence before a second sentence exists", async () => {
     const played: Uint8Array[] = [];
     const rig = harness({
-      async play(audio, onStart) {
+      async play(audio, onStart, onEnded) {
         played.push(audio);
         onStart();
+        onEnded?.();
       },
     });
     rig.pipeline.push(first);
@@ -127,12 +130,13 @@ describe("streaming speech pipeline", () => {
   it("keeps speaking a reply that is longer than the audio buffer", async () => {
     let releasePlay: () => void = () => {};
     const rig = harness({
-      async play(audio, onStart) {
+      async play(audio, onStart, onEnded) {
         rig.played.push(audio);
         onStart();
         await new Promise<void>((resolve) => {
           releasePlay = resolve;
         });
+        onEnded?.();
       },
     });
     const sentences = Array.from({ length: 8 }, (_, index) => (
@@ -157,15 +161,16 @@ describe("streaming speech pipeline", () => {
   it("does not start a second synthesis while the first is still running", async () => {
     const waiters: Array<(result: TtsResult) => void> = [];
     const rig = harness({
-      synthesize: (text) => {
-        rig.synthesized.push(text);
+      synthesize: (segment) => {
+        rig.synthesized.push(segment.text);
         return new Promise((resolve) => {
           waiters.push(resolve);
         });
       },
-      async play(audio, onStart) {
+      async play(audio, onStart, onEnded) {
         rig.played.push(audio);
         onStart();
+        onEnded?.();
       },
     });
     const sentences = Array.from({ length: 6 }, (_, index) => (
@@ -189,8 +194,8 @@ describe("streaming speech pipeline", () => {
   it("clears pending text and audio when speech is stopped", async () => {
     const waiters: Array<(result: TtsResult) => void> = [];
     const rig = harness({
-      synthesize: (text) => {
-        rig.synthesized.push(text);
+      synthesize: (segment) => {
+        rig.synthesized.push(segment.text);
         return new Promise((resolve) => {
           waiters.push(resolve);
         });
@@ -212,11 +217,45 @@ describe("streaming speech pipeline", () => {
     expect(rig.synthesized).toEqual([sentences[0]]);
   });
 
-  it("finishes the accepted prefix and says when speech is truncated", async () => {
+  it("speaks each sentence once when playback is scheduled immediately", async () => {
+    const sentences = Array.from({ length: 40 }, (_, index) => `Sentence ${index + 1} stands alone in this long reply today.`);
+    let active = 0;
+    let maxActive = 0;
     const rig = harness({
-      async play(audio, onStart) {
+      async synthesize(segment) {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        rig.synthesized.push(segment.text);
+        await Promise.resolve();
+        active -= 1;
+        if (rig.synthesized.length > sentences.length + 2) {
+          throw new Error("synthesis ran away");
+        }
+        return ok();
+      },
+      async play(audio, onStart, onEnded) {
         rig.played.push(audio);
         onStart();
+        onEnded?.();
+      },
+    });
+    for (const sentence of sentences) {
+      rig.pipeline.push(`${sentence} `);
+      await Promise.resolve();
+    }
+    rig.pipeline.finish();
+    await settle(200);
+    expect(maxActive).toBe(1);
+    expect(rig.synthesized).toEqual(sentences);
+    expect(rig.played).toHaveLength(sentences.length);
+  });
+
+  it("finishes the accepted prefix and says when speech is truncated", async () => {
+    const rig = harness({
+      async play(audio, onStart, onEnded) {
+        rig.played.push(audio);
+        onStart();
+        onEnded?.();
       },
     });
     const sentence = "This sentence is long enough to be spoken on its own today.";

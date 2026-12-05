@@ -122,6 +122,39 @@ describe("incremental speech segments", () => {
     expect(spoken.join(" ")).toContain("eva");
   });
 
+  it("claims each span once, including a sentence that is legitimately repeated", () => {
+    const segmenter = new SpeechSegmenter();
+    const sentence = "Yes that answer is complete.";
+    segmenter.append(`${sentence} ${sentence}`);
+    const firstClaim = segmenter.claim();
+    const secondClaim = segmenter.claim();
+    expect(firstClaim?.text).toBe(sentence);
+    expect(secondClaim?.text).toBe(sentence);
+    expect(firstClaim?.id).toBe(1);
+    expect(secondClaim?.id).toBe(2);
+    expect(firstClaim).not.toBeNull();
+    expect(secondClaim).not.toBeNull();
+    if (firstClaim && secondClaim) {
+      expect(secondClaim.start).toBeGreaterThan(firstClaim.end);
+    }
+    expect(segmenter.claim()).toBeNull();
+  });
+
+  it("does not claim a finished sentence again while the next sentence is growing", () => {
+    const segmenter = new SpeechSegmenter();
+    const done = "The weather today is bright and clear across the whole valley.";
+    segmenter.append(`${done} `);
+    expect(segmenter.claim()?.id).toBe(1);
+    for (const word of "The river stays quiet until evening".split(" ")) {
+      segmenter.append(`${word} `);
+      expect(segmenter.claim()).toBeNull();
+    }
+    segmenter.append("now.");
+    const next = segmenter.claim();
+    expect(next?.id).toBe(2);
+    expect(next?.text).toBe("The river stays quiet until evening now.");
+  });
+
   it("keeps the accepted prefix when the reply passes the spoken limit", () => {
     const sentence = "This sentence is long enough to be spoken on its own today.";
     const segmenter = new SpeechSegmenter();
