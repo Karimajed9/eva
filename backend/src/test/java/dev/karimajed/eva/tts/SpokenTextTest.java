@@ -39,13 +39,13 @@ class SpokenTextTest {
         assertTrue(joined.contains("Dr. Eva"));
         assertTrue(joined.contains("3.14"));
         StringBuilder many = new StringBuilder();
-        for (int index = 0; index < 30; index += 1) {
+        for (int index = 0; index < 90; index += 1) {
             many.append("Sentence number ").append(index).append(" is long enough to stand alone today. ");
         }
         var segments = SpokenText.segments(many.toString());
-        assertTrue(segments.size() <= SpokenText.MAX_SEGMENTS);
+        assertTrue(segments.size() > 80);
         assertTrue(segments.stream().allMatch(part -> part.length() <= SpokenText.MAX_SEGMENT));
         assertEquals(true, String.join(" ", segments).contains("Sentence number 0"));
-        assertEquals(true, String.join(" ", segments).contains("Sentence number 29"));
+        assertEquals(true, String.join(" ", segments).contains("Sentence number 89"));
     }
 }

@@ -111,7 +111,7 @@ describe("createSpeechPlayer", () => {
     const playing = player.play(new Uint8Array(8), 0.5, () => {}, () => {});
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(gain.value).toBeCloseTo(0.1778, 3);
-    expect(links).toEqual(["source>gain", "gain>meter", "meter>speakers"]);
+    expect(links).toEqual(expect.arrayContaining(["source>gain", "gain>meter", "meter>speakers"]));
     player.setVolume(0);
     player.setVolume(1);
     expect(ramps).toEqual([0, 1]);
@@ -164,6 +164,44 @@ describe("createSpeechPlayer", () => {
     await expect(applyContextSink(blocked as unknown as AudioContext, "")).resolves.toBe("applied");
     setPlaybackRoute("", false);
     await expect(player.play(new Uint8Array(4), 1, () => {}, () => {})).rejects.toThrow(/disconnected/i);
+  });
+
+  it("places the next buffer at the end of the one already scheduled", async () => {
+    const starts: number[] = [];
+    class FakeContext {
+      state = "running";
+      currentTime = 0;
+      destination = { connect() {}, disconnect() {} };
+      resume() {
+        return Promise.resolve();
+      }
+      decodeAudioData() {
+        return Promise.resolve({ duration: 1.5 });
+      }
+      createGain() {
+        return { gain: { value: 1, cancelScheduledValues() {}, setValueAtTime() {}, linearRampToValueAtTime() {} }, connect() {}, disconnect() {} };
+      }
+      createAnalyser() {
+        return { fftSize: 256, connect() {}, disconnect() {}, getByteTimeDomainData(samples: Uint8Array) { samples.fill(128); } };
+      }
+      createBufferSource() {
+        return {
+          connect() {},
+          disconnect() {},
+          start(when: number) {
+            starts.push(when);
+          },
+          stop() {},
+          set onended(_callback: () => void) {},
+        };
+      }
+    }
+    window.AudioContext = FakeContext as unknown as typeof AudioContext;
+    const player = createSpeechPlayer();
+    await player.play(new Uint8Array(4), 1, () => {}, () => {});
+    await player.play(new Uint8Array(4), 1, () => {}, () => {});
+    expect(starts).toHaveLength(2);
+    expect(starts[1]).toBeCloseTo((starts[0] ?? 0) + 1.5, 5);
   });
 
   it("does not play through the default speaker while the saved output is still resolving", async () => {

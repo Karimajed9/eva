@@ -24,6 +24,7 @@ afterEach(() => {
     play: async () => {},
     setVolume() {},
     setSink: async () => "applied" as const,
+    whenDrained: async () => {},
     stop() {},
     close() {},
   }));
@@ -46,6 +47,7 @@ function player(): SpeechPlayer & { plays: number } {
     },
     setVolume() {},
     setSink: async () => "applied" as const,
+    whenDrained: async () => {},
     stop() {
       seen.release();
     },
@@ -57,7 +59,7 @@ function player(): SpeechPlayer & { plays: number } {
 
 function install(options: {
   text?: string;
-  autoPlay?: boolean;
+  playback?: "off" | "complete" | "streaming";
   synthesize?: (request: TtsRequest) => Promise<{ ok: true; audio: Uint8Array; elapsedMs: number; loadMs: number | null; audioMs: number; sampleRate: number }>;
 } = {}) {
   const sent: string[] = [];
@@ -102,7 +104,7 @@ function install(options: {
     transcribeSpeech: async () => ({ ok: true as const, text: "from the microphone", elapsedMs: 1, recordingMs: 1, loadMs: null, inferenceMs: null }),
     cancelSpeech: async () => {},
     getTtsStatus: async () => ({ engine: "kokoro" as const, available: true, detail: "Kokoro is configured.", loadMs: null }),
-    getTtsPreferences: async () => ({ voice: "af_heart" as const, speed: 1, volume: 0.5, autoPlay: options.autoPlay ?? false }),
+    getTtsPreferences: async () => ({ voice: "af_heart" as const, speed: 1, volume: 0.5, playback: options.playback ?? "off" as const }),
     saveTtsPreferences: async (preferences) => preferences,
     synthesizeSpeech: async (request) => {
       spoken.push(request);
@@ -173,17 +175,72 @@ describe("local speech playback", () => {
       stop() {},
       setVolume() {},
       setSink: async () => "applied" as const,
+      whenDrained: async () => {},
       close() {},
     }));
     render(<App />);
     await screen.findByText(/local models stay on this machine/i);
     showVoice();
-    fireEvent.click(screen.getByRole("checkbox", { name: "Speak completed replies" }));
+    fireEvent.change(screen.getByLabelText("Playback"), { target: { value: "complete" } });
     fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Hi" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(tracker.spoken.length).toBeGreaterThan(0));
     expect(tracker.spoken[0]?.text).toContain("Automatic playback");
     expect(await screen.findByText(/spoke in/i)).toBeInTheDocument();
+  });
+
+  it("speaks the first sentence before the reply finishes", async () => {
+    const first = "The weather today is bright and clear across the whole valley.";
+    const second = "The river stays quiet until the evening wind arrives.";
+    const tracker = install({ playback: "streaming" });
+    const gate: { emit: (delta: { type: "delta"; seq: number; text: string }) => void; release: () => void } = {
+      emit: () => {},
+      release: () => {},
+    };
+    window.eva = {
+      ...window.eva!,
+      subscribeConversation: (listener) => {
+        gate.emit = listener;
+        return () => {};
+      },
+      sendConversation: (request) => new Promise((resolve) => {
+        gate.release = () => resolve({
+          ok: true,
+          provider: request.provider,
+          model: request.model,
+          text: `${first} ${second}`,
+          usage: null,
+        });
+        queueMicrotask(() => {
+          gate.emit({ type: "delta", seq: 1, text: `${first} ` });
+        });
+      }),
+    };
+    setSpeechPlayer(() => ({
+      play: async (_wav, _volume, _level, onStart) => {
+        onStart();
+      },
+      stop() {},
+      setVolume() {},
+      setSink: async () => "applied" as const,
+      whenDrained: async () => {},
+      close() {},
+    }));
+    render(<App />);
+    await screen.findByText(/local models stay on this machine/i);
+    showVoice();
+    fireEvent.change(screen.getByLabelText("Playback"), { target: { value: "streaming" } });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Hi" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(tracker.spoken.some((item) => item.text.includes("weather"))).toBe(true));
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    gate.emit({ type: "delta", seq: 2, text: second });
+    const spokenBeforeStop = tracker.spoken.length;
+    fireEvent.click(screen.getByRole("button", { name: "Stop speaking" }));
+    expect(await screen.findByText(/speech stopped/i)).toBeInTheDocument();
+    gate.release();
+    expect(await screen.findByText(/evening wind/i)).toBeInTheDocument();
+    expect(tracker.spoken.length).toBe(spokenBeforeStop);
   });
 
   it("does not speak a failed reply", async () => {
@@ -199,7 +256,7 @@ describe("local speech playback", () => {
     render(<App />);
     await screen.findByText(/local models stay on this machine/i);
     showVoice();
-    fireEvent.click(screen.getByRole("checkbox", { name: "Speak completed replies" }));
+    fireEvent.change(screen.getByLabelText("Playback"), { target: { value: "complete" } });
     fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Hi" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(await screen.findByText(/model failed/i)).toBeInTheDocument();
@@ -222,6 +279,7 @@ describe("local speech playback", () => {
         live.push(volume);
       },
       setSink: async () => "applied" as const,
+      whenDrained: async () => {},
       stop() {
         release();
       },

@@ -32,6 +32,20 @@ class KokoroSpeechEngineTest {
     }
 
     @Test
+    void warmUpLoadsOnceAndALaterRequestReusesThatWorker() throws Exception {
+        KokoroSpeechEngine engine = engine();
+        engine.warmUp();
+        engine.warmUp();
+        assertEquals(1, engine.launches());
+        assertEquals(15L, engine.loadMs());
+        TtsAudio audio = engine.synthesize("af_heart", 1.0, "Hello from EVA.", "req-warm");
+        assertEquals(1, engine.launches());
+        assertEquals(0L, audio.loadMs());
+        assertTrue(audio.wav().length > 44);
+        engine.close();
+    }
+
+    @Test
     void dropsALateResultAfterCancelAndRestartsAfterACrash() throws Exception {
         KokoroSpeechEngine engine = engine();
         AtomicReference<Throwable> failure = new AtomicReference<>();

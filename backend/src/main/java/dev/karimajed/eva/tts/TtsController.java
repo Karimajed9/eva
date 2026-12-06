@@ -37,6 +37,12 @@ public class TtsController {
                 .body(audio.wav());
     }
 
+    @PostMapping("/warmup")
+    public ResponseEntity<Map<String, String>> warmup() {
+        speech.warmUpAsync();
+        return ResponseEntity.accepted().body(Map.of("status", "WARMING"));
+    }
+
     @PostMapping("/cancel")
     public Map<String, String> cancel() {
         speech.cancel();

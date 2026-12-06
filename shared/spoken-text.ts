@@ -15,12 +15,19 @@ const ABBREVIATIONS = new Set([
   "u.k",
 ]);
 
-export const MAX_SPOKEN_CHARS = 4_000;
-export const MAX_SPEECH_SEGMENTS = 80;
+/** One Kokoro request stays at or under this length. */
 export const MAX_SEGMENT_CHARS = 500;
+/** Fragments shorter than this stay held so they can join a neighbor. */
+export const SHORT_FRAGMENT_CHARS = 40;
 
 export function spokenText(source: string): string {
+  return normalizeSpoken(source);
+}
+
+function normalizeSpoken(source: string): string {
   let text = source.replace(/\r\n/g, "\n");
+  text = text.replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, " ");
+  text = text.replace(/<\|[^|>]{1,40}\|>/g, " ");
   text = text.replace(/```[\w-]*\n?[\s\S]*?```/g, " code block omitted. ");
   text = text.replace(/`[^`\n]{1,80}`/g, (token) => ` ${token.slice(1, -1)} `);
   text = text.replace(/`[^`]*`/g, " code omitted. ");
@@ -34,17 +41,16 @@ export function spokenText(source: string): string {
   text = text.replace(/^\s*(\d+)[.)]\s+/gm, "$1, ");
   text = text.replace(/[*_~]+/g, "");
   text = text.replace(/[ \t]+\n/g, "\n");
-  text = text.replace(/\n{2,}/g, ". ");
-  text = text.replace(/\n/g, " ");
-  text = text.replace(/\s{2,}/g, " ").trim();
-  if (text.length > MAX_SPOKEN_CHARS) {
-    return text.slice(0, MAX_SPOKEN_CHARS).trim();
-  }
-  return text;
+  text = text.replace(/\n+/g, ". ");
+  return text.replace(/\s{2,}/g, " ").trim();
 }
 
 export function speakableSegments(source: string): string[] {
-  const spoken = spokenText(source);
+  return segmentsOfSpoken(spokenText(source));
+}
+
+/** Sentence splits of text that has already been normalized for speech. */
+export function segmentsOfSpoken(spoken: string): string[] {
   if (spoken.length === 0) {
     return [];
   }
@@ -70,9 +76,44 @@ export function speakableSegments(source: string): string[] {
   return boundSegments(mergeShort(parts.flatMap(splitLong)));
 }
 
+/**
+ * Complete sentences that can be spoken now.
+ * A sentence is released when its closing punctuation arrives, including a short one.
+ * The unfinished tail stays held. A sentence is split only after MAX_SEGMENT_CHARS,
+ * and then on a phrase boundary.
+ */
+export function stableSpokenSegments(spoken: string): string[] {
+  const { complete, tail } = splitSentences(spoken);
+  const pieces = complete.flatMap(splitLong);
+  if (tail.length > MAX_SEGMENT_CHARS) {
+    const extra = splitLong(tail);
+    pieces.push(...extra.slice(0, -1));
+  }
+  return pieces.filter((part) => part.length > 0);
+}
+
+function splitSentences(spoken: string): { complete: string[]; tail: string } {
+  const complete: string[] = [];
+  let start = 0;
+  for (let index = 0; index < spoken.length; index += 1) {
+    const mark = spoken[index];
+    if ((mark === "." || mark === "!" || mark === "?") && boundary(spoken, index)) {
+      while (index + 1 < spoken.length && spoken[index + 1] === ".") {
+        index += 1;
+      }
+      const piece = spoken.slice(start, index + 1).trim();
+      if (piece.length > 0) {
+        complete.push(piece);
+      }
+      start = index + 1;
+    }
+  }
+  return { complete, tail: spoken.slice(start).trim() };
+}
+
 function boundary(text: string, index: number): boolean {
   const mark = text[index];
-  if (mark === "." && digit(text[index - 1]) && digit(text[index + 1])) {
+  if ((mark === "." || mark === ",") && digit(text[index - 1]) && (digit(text[index + 1]) || (mark === "." && index === text.length - 1))) {
     return false;
   }
   const next = text[index + 1];
@@ -121,7 +162,7 @@ function mergeShort(parts: string[]): string[] {
   const merged: string[] = [];
   for (const part of parts) {
     const last = merged.at(-1);
-    if (last && (last.length < 40 || part.length < 40) && last.length + 1 + part.length <= MAX_SEGMENT_CHARS) {
+    if (last && (last.length < SHORT_FRAGMENT_CHARS || part.length < SHORT_FRAGMENT_CHARS) && last.length + 1 + part.length <= MAX_SEGMENT_CHARS) {
       merged[merged.length - 1] = `${last} ${part}`;
       continue;
     }
@@ -131,19 +172,7 @@ function mergeShort(parts: string[]): string[] {
 }
 
 function boundSegments(parts: string[]): string[] {
-  const bounded = parts.filter((part) => part.length > 0);
-  while (bounded.length > MAX_SPEECH_SEGMENTS) {
-    const last = bounded.at(-1) ?? "";
-    const previous = bounded.at(-2) ?? "";
-    if (previous.length + 1 + last.length > MAX_SEGMENT_CHARS) {
-      break;
-    }
-    bounded.pop();
-    bounded.pop();
-    bounded.push(`${previous} ${last}`.trim());
-  }
-  return bounded
-    .slice(0, MAX_SPEECH_SEGMENTS)
+  return parts
     .map((part) => (part.length > MAX_SEGMENT_CHARS ? part.slice(0, MAX_SEGMENT_CHARS).trim() : part))
     .filter((part) => part.length > 0);
 }

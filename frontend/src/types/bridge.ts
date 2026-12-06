@@ -31,6 +31,7 @@ export interface EvaBridge {
   saveTtsPreferences(preferences: TtsPreferences): Promise<TtsPreferences>;
   synthesizeSpeech(request: TtsRequest): Promise<TtsResult>;
   cancelTts(): Promise<void>;
+  warmTts?(): Promise<void>;
   getAudioDevicePreferences(): Promise<AudioDevicePreferences>;
   saveAudioDevicePreferences(preferences: AudioDevicePreferences): Promise<AudioDevicePreferences>;
   subscribeConversation(listener: (delta: ConversationDelta) => void): () => void;

@@ -64,6 +64,11 @@ final class KokoroWorker implements AutoCloseable {
         return loadMs;
     }
 
+    /** Starts the resident process and loads the model. Does not synthesize speech. */
+    void warmUp() {
+        ensureStarted();
+    }
+
     KokoroChunk synthesize(String id, String voice, String lang, double speed, String text) {
         if (closed.get()) {
             throw new TtsException("engine-error", 502, "Local speech failed.");

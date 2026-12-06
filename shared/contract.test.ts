@@ -103,6 +103,7 @@ describe("IpcChannel", () => {
       "eva:tts:get",
       "eva:tts:synthesize",
       "eva:tts:cancel",
+      "eva:tts:warm",
       "eva:tts:get-preferences",
       "eva:tts:save-preferences",
       "eva:audio:get-device-preferences",
