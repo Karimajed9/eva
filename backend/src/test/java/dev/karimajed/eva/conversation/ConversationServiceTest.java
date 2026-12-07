@@ -2,6 +2,7 @@ package dev.karimajed.eva.conversation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -9,8 +10,11 @@ import dev.karimajed.eva.conversation.ConversationModels.ChatTurn;
 import dev.karimajed.eva.conversation.ConversationModels.ModelChoice;
 import dev.karimajed.eva.conversation.ConversationModels.ProviderId;
 import dev.karimajed.eva.conversation.ConversationModels.ProviderStatus;
+import dev.karimajed.eva.conversation.ConversationModels.ReasoningNote;
 import dev.karimajed.eva.conversation.ConversationModels.Reply;
 import dev.karimajed.eva.conversation.ConversationModels.SendCommand;
+import dev.karimajed.eva.conversation.ConversationModels.TurnTimings;
+import dev.karimajed.eva.conversation.ConversationModels.Usage;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -192,6 +196,66 @@ class ConversationServiceTest {
     }
 
     @Test
+    void reasoningDefaultsToOffAndAnUnknownModeIsRejected() {
+        Fake ollama = new Fake(ProviderId.OLLAMA, true, true);
+        ConversationService service = service(ollama, new Fake(ProviderId.OPENAI, false, true));
+
+        service.send(new SendCommand("ollama", "local-model", false, "Hello"));
+        assertEquals(ReasoningMode.OFF, ollama.reasoning);
+
+        ConversationException invalid = assertThrows(ConversationException.class,
+                () -> service.send(new SendCommand("ollama", "local-model", false, "Hello", "always")));
+        assertEquals("invalid", invalid.code());
+        assertEquals(1, ollama.calls.get());
+
+        service.send(new SendCommand("ollama", "local-model", false, "Think", "on"));
+        assertEquals(ReasoningMode.ON, ollama.reasoning);
+        service.send(new SendCommand("ollama", "local-model", false, "As the model prefers", "default"));
+        assertEquals(ReasoningMode.MODEL_DEFAULT, ollama.reasoning);
+    }
+
+    @Test
+    void providerTimingsAndReasoningStayOnTheReply() {
+        Fake ollama = new Fake(ProviderId.OLLAMA, true, true);
+        ollama.canned = new Reply(
+                "ollama",
+                "local-model",
+                "Reply 1",
+                new Usage(499, 20, null),
+                new TurnTimings(5L, 499, 70L, 558L, 20, 337L, 59.35, 894L, false),
+                new ReasoningNote("off", "off", null));
+        ConversationService service = service(ollama, new Fake(ProviderId.OPENAI, false, true));
+
+        Reply reply = service.send(new SendCommand("ollama", "local-model", false, "Hey", "off"));
+
+        assertEquals(558L, reply.timings().firstVisibleMs());
+        assertEquals(20, reply.timings().generatedTokens());
+        assertFalse(reply.timings().reasoned());
+        assertEquals("off", reply.reasoning().applied());
+        assertNull(reply.reasoning().notice());
+    }
+
+    @Test
+    void cancelDuringReasoningKeepsTheQuestionAndForwardsNoTrace() {
+        Fake ollama = new Fake(ProviderId.OLLAMA, true, true);
+        ollama.signalThinking = true;
+        ConversationService service = service(ollama, new Fake(ProviderId.OPENAI, false, true));
+        List<String> deltas = new ArrayList<>();
+
+        ConversationException error = assertThrows(ConversationException.class, () -> service.emit(
+                service.prepare(new SendCommand("ollama", "local-model", false, "Hey", "on")),
+                deltas::add,
+                () -> service.cancel()));
+
+        assertEquals("cancelled", error.code());
+        assertTrue(deltas.isEmpty());
+        assertEquals(1, service.catalog().messages().size());
+        assertEquals("user", service.catalog().messages().get(0).role());
+        assertEquals(ChatTurn.STOPPED, service.catalog().messages().get(0).status());
+        assertFalse(error.detail().toLowerCase().contains("reason"));
+    }
+
+    @Test
     void reportsOllamaUnavailableFromDiscovery() {
         Fake ollama = new Fake(ProviderId.OLLAMA, false, true);
         ConversationService service = service(ollama, new Fake(ProviderId.OPENAI, false, true));
@@ -235,6 +299,26 @@ class ConversationServiceTest {
                     List.of(new ModelChoice(model, model)));
         }
 
+        private ReasoningMode reasoning = ReasoningMode.OFF;
+        private boolean signalThinking;
+        private Reply canned;
+
+        @Override
+        public Reply stream(
+                List<ChatTurn> history,
+                String model,
+                String systemPrompt,
+                CancelToken cancel,
+                ReasoningMode reasoning,
+                java.util.function.Consumer<String> onDelta,
+                Runnable onThinking) {
+            this.reasoning = reasoning == null ? ReasoningMode.OFF : reasoning;
+            if (signalThinking) {
+                onThinking.run();
+            }
+            return stream(history, model, systemPrompt, cancel, onDelta);
+        }
+
         @Override
         public Reply stream(List<ChatTurn> history, String model, String systemPrompt, CancelToken cancel, java.util.function.Consumer<String> onDelta) {
             calls.incrementAndGet();
@@ -259,6 +343,10 @@ class ConversationServiceTest {
             }
             seen.add(List.copyOf(history));
             assertTrue(systemPrompt.contains("EVA"));
+            if (canned != null) {
+                onDelta.accept(canned.text());
+                return canned;
+            }
             onDelta.accept("Re");
             if (cancelOnDelta) {
                 onDelta.accept("LATE");

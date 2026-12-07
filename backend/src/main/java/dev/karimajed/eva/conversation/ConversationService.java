@@ -58,6 +58,7 @@ public class ConversationService {
 
     public Prepared prepare(SendCommand command) {
         ProviderId providerId = validate(command);
+        ReasoningMode reasoning = reasoning(command);
         if (providerId == ProviderId.OPENAI && !command.cloudEnabled()) {
             throw new ConversationException("cloud-denied", 403, "Cloud mode is off. Nothing was sent.");
         }
@@ -90,7 +91,15 @@ public class ConversationService {
             activeEpoch = epoch;
             activeOpen = true;
         }
-        return new Prepared(provider, providerId, cancel, epoch, request, text, command.model());
+        return new Prepared(provider, providerId, cancel, epoch, request, text, command.model(), reasoning);
+    }
+
+    private static ReasoningMode reasoning(SendCommand command) {
+        ReasoningMode mode = ReasoningMode.fromWire(command.reasoning());
+        if (mode == null) {
+            throw new ConversationException("invalid", 400, "The reasoning mode is not valid.");
+        }
+        return mode;
     }
 
     /**
@@ -115,6 +124,13 @@ public class ConversationService {
     }
 
     public Reply emit(Prepared prepared, Consumer<String> onDelta) {
+        return emit(prepared, onDelta, () -> {
+        });
+    }
+
+    public Reply emit(Prepared prepared, Consumer<String> onDelta, Runnable onThinking) {
+        Runnable thinking = onThinking == null ? () -> {
+        } : onThinking;
         try {
             if (prepared.cancel().isCancelled()) {
                 throw new ConversationException("cancelled", 409, "The reply was cancelled.");
@@ -124,7 +140,9 @@ public class ConversationService {
                     prepared.model(),
                     personality.prompt(),
                     prepared.cancel(),
-                    piece -> acceptDelta(prepared, piece, onDelta));
+                    prepared.reasoning(),
+                    piece -> acceptDelta(prepared, piece, onDelta),
+                    thinking);
             if (!currentTurn(prepared)) {
                 throw new ConversationException("cancelled", 409, "The reply was cancelled.");
             }
@@ -146,7 +164,13 @@ public class ConversationService {
                 activePartial.setLength(0);
                 trim();
             }
-            return new Reply(reply.provider(), reply.model(), text, reply.usage());
+            return new Reply(
+                    reply.provider(),
+                    reply.model(),
+                    text,
+                    reply.usage(),
+                    reply.timings(),
+                    reply.reasoning());
         } catch (ConversationException exception) {
             synchronized (this) {
                 if ("cancelled".equals(exception.code()) && currentTurn(prepared)) {
@@ -276,6 +300,7 @@ public class ConversationService {
             int epoch,
             List<ChatTurn> request,
             String text,
-            String model) {
+            String model,
+            ReasoningMode reasoning) {
     }
 }

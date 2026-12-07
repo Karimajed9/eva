@@ -14,4 +14,19 @@ public interface ChatProvider {
     ProviderStatus describe();
 
     Reply stream(List<ChatTurn> history, String model, String systemPrompt, CancelToken cancel, Consumer<String> onDelta);
+
+    /**
+     * OpenAI ignores the reasoning mode. Ollama applies it. {@code onThinking}
+     * reports that hidden reasoning started and carries no reasoning text.
+     */
+    default Reply stream(
+            List<ChatTurn> history,
+            String model,
+            String systemPrompt,
+            CancelToken cancel,
+            ReasoningMode reasoning,
+            Consumer<String> onDelta,
+            Runnable onThinking) {
+        return stream(history, model, systemPrompt, cancel, onDelta);
+    }
 }

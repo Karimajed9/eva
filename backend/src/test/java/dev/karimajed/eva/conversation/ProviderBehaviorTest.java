@@ -60,9 +60,12 @@ class ProviderBehaviorTest {
                 ignored -> {
                 }));
         assertEquals("model-missing", error.code());
-        assertEquals("/api/chat", missing.paths.get(0));
-        assertFalse(missing.bodies.get(0).contains("/api/pull"));
-        assertTrue(missing.bodies.get(0).contains("\"stream\":true"));
+        assertTrue(missing.paths.contains("/api/chat"));
+        String chat = missing.bodies.stream().filter(body -> body.contains("\"stream\"")).findFirst().orElseThrow();
+        assertFalse(chat.contains("/api/pull"));
+        assertTrue(chat.contains("\"stream\":true"));
+        assertTrue(chat.contains("\"think\":false"));
+        assertFalse(chat.contains("\"options\""));
     }
 
     @Test
@@ -85,7 +88,9 @@ class ProviderBehaviorTest {
         assertEquals(4, reply.usage().promptTokens());
         assertEquals(2, reply.usage().completionTokens());
         assertNull(reply.usage().estimatedUsd());
-        assertTrue(http.bodies.get(0).contains("\"stream\":true"));
+        String chat = http.bodies.stream().filter(body -> body.contains("\"stream\"")).findFirst().orElseThrow();
+        assertTrue(chat.contains("\"stream\":true"));
+        assertTrue(chat.contains("\"think\":false"));
         assertTrue(http.paths.stream().noneMatch(path -> path.contains("pull")));
     }
 
@@ -110,6 +115,23 @@ class ProviderBehaviorTest {
         RecordingHttp http = new RecordingHttp();
         assertThrows(IllegalStateException.class, () -> new OllamaChatProvider(http, "https://models.example/v1"));
         assertThrows(IllegalStateException.class, () -> new OllamaChatProvider(http, "http://10.0.0.8:11434"));
+    }
+
+    @Test
+    void openAiIgnoresTheReasoningMode() {
+        OpenAiChatProvider provider = new OpenAiChatProvider(null, false);
+        ConversationException error = assertThrows(ConversationException.class, () -> provider.stream(
+                List.of(new ChatTurn("user", "Hi")),
+                "gpt-4o-mini",
+                "You are EVA.",
+                new CancelToken(),
+                ReasoningMode.ON,
+                ignored -> {
+                },
+                () -> {
+                }));
+        assertEquals("credentials", error.code());
+        assertFalse(error.detail().toLowerCase().contains("think"));
     }
 
     @Test

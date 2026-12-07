@@ -53,8 +53,9 @@ class ConversationStreamFlushTest {
                 0,
                 List.of(),
                 "hi",
-                "slow-model"));
-        when(conversations.emit(any(), any())).thenAnswer(invocation -> {
+                "slow-model",
+                ReasoningMode.OFF));
+        when(conversations.emit(any(), any(), any())).thenAnswer(invocation -> {
             @SuppressWarnings("unchecked")
             Consumer<String> onDelta = invocation.getArgument(1);
             onDelta.accept("alpha");
