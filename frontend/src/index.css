@@ -841,6 +841,7 @@ textarea {
 }
 
 .orb[data-phase="processing"],
+.orb[data-phase="thinking"],
 .orb[data-phase="responding"] {
   filter: saturate(1.2);
 }

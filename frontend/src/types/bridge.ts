@@ -2,7 +2,7 @@ import type {
   AppInfo,
   BackendStatus,
   CatalogResult,
-  ConversationDelta,
+  ConversationUpdate,
   ConversationRequest,
   ConversationResult,
   SpeechResult,
@@ -12,6 +12,7 @@ import type { SpeechAudioRequest, SpeechPreferences } from "../../../shared/spee
 import type { TtsRequest, TtsResult, TtsStatus } from "../../../shared/tts";
 import type { AudioDevicePreferences } from "../../../shared/audio-device-preferences";
 import type { TtsPreferences } from "../../../shared/tts-preferences";
+import type { ReasoningPreferences } from "../../../shared/reasoning-preferences";
 
 export interface EvaBridge {
   getBackendStatus(): Promise<BackendStatus>;
@@ -34,7 +35,9 @@ export interface EvaBridge {
   warmTts?(): Promise<void>;
   getAudioDevicePreferences(): Promise<AudioDevicePreferences>;
   saveAudioDevicePreferences(preferences: AudioDevicePreferences): Promise<AudioDevicePreferences>;
-  subscribeConversation(listener: (delta: ConversationDelta) => void): () => void;
+  getReasoningPreferences(): Promise<ReasoningPreferences>;
+  saveReasoningPreferences(preferences: ReasoningPreferences): Promise<ReasoningPreferences>;
+  subscribeConversation(listener: (event: ConversationUpdate) => void): () => void;
 }
 
 declare global {

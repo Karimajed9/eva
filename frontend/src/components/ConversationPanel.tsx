@@ -8,6 +8,7 @@ import type { VoiceView } from "../speech/useVoice";
 import { ttsVoices, type PlaybackMode, type TtsVoiceId } from "../../../shared/tts-preferences";
 import type { SpeechLanguage } from "../../../shared/speech-preferences";
 import { HudPanel } from "./HudPanel";
+import { replyTimingTitle, usageLine } from "../reply-timing";
 
 const bottomSlack = 8;
 
@@ -135,6 +136,26 @@ export function ConversationPanel({ conversation, speech, voice, devices }: Conv
                   {models.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
                 </select>
               </label>
+              {conversation.provider === "ollama" ? (
+                <label>
+                  Reasoning
+                  <select
+                    aria-label="Reasoning mode"
+                    value={conversation.reasoningMode}
+                    disabled={conversation.reasoningControl === "unsupported"}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      if (value === "off" || value === "on" || value === "default") {
+                        conversation.setReasoningMode(value);
+                      }
+                    }}
+                  >
+                    <option value="off" disabled={conversation.reasoningControl === "required"}>Fast conversation — Off</option>
+                    <option value="on">Deep reasoning — On</option>
+                    <option value="default">Model default</option>
+                  </select>
+                </label>
+              ) : null}
               <button type="button" onClick={() => void conversation.reset()}>New conversation</button>
             </div>
             {conversation.provider === "openai" ? (
@@ -149,6 +170,9 @@ export function ConversationPanel({ conversation, speech, voice, devices }: Conv
                   Send messages to OpenAI
                 </label>
               </p>
+            ) : null}
+            {conversation.provider === "ollama" && conversation.reasoningHint ? (
+              <p className="notice" data-testid="reasoning-hint">{conversation.reasoningHint}</p>
             ) : null}
           </Fold>
           <Fold title="Listening" summary={languageLabel}>
@@ -192,11 +216,8 @@ export function ConversationPanel({ conversation, speech, voice, devices }: Conv
           )}
         </div>
         {conversation.usage ? (
-          <p className="usage-line" data-testid="usage">
-            {conversation.usage.promptTokens} prompt tokens
-            {" · "}
-            {conversation.usage.completionTokens} completion tokens
-            {conversation.usage.estimatedUsd === null ? "" : ` · about $${conversation.usage.estimatedUsd.toFixed(4)}`}
+          <p className="usage-line" data-testid="usage" title={replyTimingTitle(conversation.timings) || undefined}>
+            {usageLine(conversation.usage, conversation.timings, conversation.provider)}
           </p>
         ) : null}
         {voice.notice ? (

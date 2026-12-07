@@ -1,5 +1,6 @@
 package dev.karimajed.eva.conversation;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -33,6 +34,19 @@ class StreamLinesTest {
         assertTrue(events.get(2).contains("\"completionTokens\":2"));
         assertTrue(events.get(2).contains("\"estimatedUsd\":null"));
         assertFalse(output.toString(StandardCharsets.UTF_8).contains("unit-test-credential"));
+        assertTrue(events.get(2).contains("\"timings\":null"));
+        assertTrue(events.get(2).contains("\"reasoning\":null"));
+    }
+
+    @Test
+    void thinkingStatusCarriesNoTrace() throws Exception {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        StreamLines lines = new StreamLines(output, new ObjectMapper());
+        lines.thinking();
+        String body = output.toString(StandardCharsets.UTF_8).trim();
+        assertEquals("{\"type\":\"status\",\"seq\":1,\"phase\":\"thinking\"}", body);
+        assertFalse(body.contains("secret-trace"));
+        assertFalse(body.contains("\"text\""));
     }
 
     @Test

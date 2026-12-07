@@ -5,7 +5,7 @@ import { orbTone } from "../status-copy";
 
 interface OrbProps {
   state: BackendState;
-  phase?: "idle" | "processing" | "responding" | "error" | "recording" | "preparing" | "speaking";
+  phase?: "idle" | "processing" | "thinking" | "responding" | "error" | "recording" | "preparing" | "speaking";
   micLevel?: number;
 }
 

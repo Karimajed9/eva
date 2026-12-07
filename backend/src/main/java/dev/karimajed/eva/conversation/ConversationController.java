@@ -47,6 +47,13 @@ public class ConversationController {
                             } catch (IOException exception) {
                                 throw new ConversationException("cancelled", 409, "The reply stream closed before it finished.");
                             }
+                        }, () -> {
+                            try {
+                                lines.thinking();
+                                response.flushBuffer();
+                            } catch (IOException exception) {
+                                throw new ConversationException("cancelled", 409, "The reply stream closed before it finished.");
+                            }
                         });
                         lines.done(reply);
                         response.flushBuffer();

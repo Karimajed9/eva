@@ -23,6 +23,8 @@ export const IpcChannel = {
   saveTtsPreferences: "eva:tts:save-preferences",
   getAudioDevicePreferences: "eva:audio:get-device-preferences",
   saveAudioDevicePreferences: "eva:audio:save-device-preferences",
+  getReasoningPreferences: "eva:reasoning:get-preferences",
+  saveReasoningPreferences: "eva:reasoning:save-preferences",
 } as const;
 
 export type IpcChannelName = (typeof IpcChannel)[keyof typeof IpcChannel];
@@ -179,9 +181,37 @@ export const conversationCodes = [
 ] as const;
 export type ConversationCode = (typeof conversationCodes)[number];
 
+export const reasoningModes = ["off", "on", "default"] as const;
+export type ReasoningMode = (typeof reasoningModes)[number];
+
+export const reasoningControls = ["optional", "required", "unsupported", "unknown"] as const;
+export type ReasoningControl = (typeof reasoningControls)[number];
+
+export const reasoningApplications = ["off", "on", "default", "lowest"] as const;
+export type ReasoningApplication = (typeof reasoningApplications)[number];
+
 export interface ConversationModel {
   id: string;
   label: string;
+  reasoning: ReasoningControl;
+}
+
+export interface ConversationTimings {
+  loadMs: number | null;
+  promptTokens: number | null;
+  promptEvalMs: number | null;
+  firstVisibleMs: number | null;
+  generatedTokens: number | null;
+  generationMs: number | null;
+  tokensPerSecond: number | null;
+  totalMs: number | null;
+  reasoned: boolean;
+}
+
+export interface ReasoningOutcome {
+  requested: ReasoningMode;
+  applied: ReasoningApplication;
+  notice: string | null;
 }
 
 export interface ConversationProviderStatus {
@@ -216,6 +246,7 @@ export interface ConversationRequest {
   model: string;
   cloudEnabled: boolean;
   text: string;
+  reasoning: ReasoningMode;
 }
 
 export interface ConversationSuccess {
@@ -224,6 +255,8 @@ export interface ConversationSuccess {
   model: string;
   text: string;
   usage: ConversationUsage | null;
+  timings: ConversationTimings | null;
+  reasoning: ReasoningOutcome | null;
 }
 
 export interface ConversationFailure {
@@ -241,8 +274,17 @@ export interface ConversationDelta {
   text: string;
 }
 
+export interface ConversationStatusEvent {
+  type: "status";
+  seq: number;
+  phase: "thinking";
+}
+
+export type ConversationUpdate = ConversationDelta | ConversationStatusEvent;
+
 export type ConversationStreamLine =
   | { kind: "delta"; seq: number; text: string }
+  | { kind: "status"; seq: number; phase: "thinking" }
   | { kind: "done"; seq: number; result: ConversationSuccess }
   | { kind: "error"; seq: number; result: ConversationFailure };
 
@@ -257,13 +299,28 @@ function isShortText(value: unknown, max: number): value is string {
 }
 
 function parseModel(value: unknown): ConversationModel | null {
-  if (!isRecord(value) || !hasExactKeys(value, ["id", "label"])) {
+  if (!isRecord(value) || !hasExactKeys(value, ["id", "label", "reasoning"])) {
     return null;
   }
   if (!isShortText(value.id, 80) || !MODEL_ID.test(value.id) || !isShortText(value.label, 80)) {
     return null;
   }
-  return { id: value.id, label: value.label };
+  if (!isReasoningControl(value.reasoning)) {
+    return null;
+  }
+  return { id: value.id, label: value.label, reasoning: value.reasoning };
+}
+
+function isReasoningMode(value: unknown): value is ReasoningMode {
+  return typeof value === "string" && (reasoningModes as readonly string[]).includes(value);
+}
+
+function isReasoningControl(value: unknown): value is ReasoningControl {
+  return typeof value === "string" && (reasoningControls as readonly string[]).includes(value);
+}
+
+function isReasoningApplication(value: unknown): value is ReasoningApplication {
+  return typeof value === "string" && (reasoningApplications as readonly string[]).includes(value);
 }
 
 function parseMessage(value: unknown): ConversationMessage | null {
@@ -283,6 +340,82 @@ function parseMessage(value: unknown): ConversationMessage | null {
     return null;
   }
   return { role: value.role, text: value.text, status: value.status };
+}
+
+function parseNullableCount(value: unknown, max: number): number | null | undefined {
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > max) {
+    return undefined;
+  }
+  return value;
+}
+
+function parseTimings(value: unknown): ConversationTimings | null | undefined {
+  if (value === null) {
+    return null;
+  }
+  if (!isRecord(value) || !hasExactKeys(value, [
+    "loadMs",
+    "promptTokens",
+    "promptEvalMs",
+    "firstVisibleMs",
+    "generatedTokens",
+    "generationMs",
+    "tokensPerSecond",
+    "totalMs",
+    "reasoned",
+  ])) {
+    return undefined;
+  }
+  const loadMs = parseNullableCount(value.loadMs, 600_000);
+  const promptTokens = parseNullableCount(value.promptTokens, 10_000_000);
+  const promptEvalMs = parseNullableCount(value.promptEvalMs, 600_000);
+  const firstVisibleMs = parseNullableCount(value.firstVisibleMs, 600_000);
+  const generatedTokens = parseNullableCount(value.generatedTokens, 10_000_000);
+  const generationMs = parseNullableCount(value.generationMs, 600_000);
+  const totalMs = parseNullableCount(value.totalMs, 600_000);
+  if ([loadMs, promptTokens, promptEvalMs, firstVisibleMs, generatedTokens, generationMs, totalMs].includes(undefined)) {
+    return undefined;
+  }
+  if (value.tokensPerSecond !== null && (typeof value.tokensPerSecond !== "number" || !Number.isFinite(value.tokensPerSecond) || value.tokensPerSecond < 0 || value.tokensPerSecond > 100_000)) {
+    return undefined;
+  }
+  if (typeof value.reasoned !== "boolean") {
+    return undefined;
+  }
+  return {
+    loadMs: loadMs ?? null,
+    promptTokens: promptTokens ?? null,
+    promptEvalMs: promptEvalMs ?? null,
+    firstVisibleMs: firstVisibleMs ?? null,
+    generatedTokens: generatedTokens ?? null,
+    generationMs: generationMs ?? null,
+    tokensPerSecond: value.tokensPerSecond as number | null,
+    totalMs: totalMs ?? null,
+    reasoned: value.reasoned,
+  };
+}
+
+function parseReasoningOutcome(value: unknown): ReasoningOutcome | null | undefined {
+  if (value === null) {
+    return null;
+  }
+  if (!isRecord(value) || !hasExactKeys(value, ["requested", "applied", "notice"])) {
+    return undefined;
+  }
+  if (!isReasoningMode(value.requested) || !isReasoningApplication(value.applied)) {
+    return undefined;
+  }
+  if (value.notice !== null && !isShortText(value.notice, 200)) {
+    return undefined;
+  }
+  return {
+    requested: value.requested,
+    applied: value.applied,
+    notice: value.notice,
+  };
 }
 
 function parseUsage(value: unknown): ConversationUsage | null {
@@ -309,13 +442,13 @@ function parseUsage(value: unknown): ConversationUsage | null {
 }
 
 export function parseConversationRequest(value: unknown): ConversationRequest | null {
-  if (!isRecord(value) || !hasExactKeys(value, ["provider", "model", "cloudEnabled", "text"])) {
+  if (!isRecord(value) || !hasExactKeys(value, ["provider", "model", "cloudEnabled", "text", "reasoning"])) {
     return null;
   }
   if (!isProvider(value.provider) || typeof value.model !== "string" || !MODEL_ID.test(value.model)) {
     return null;
   }
-  if (typeof value.cloudEnabled !== "boolean" || typeof value.text !== "string") {
+  if (typeof value.cloudEnabled !== "boolean" || typeof value.text !== "string" || !isReasoningMode(value.reasoning)) {
     return null;
   }
   const text = value.text.trim();
@@ -327,6 +460,7 @@ export function parseConversationRequest(value: unknown): ConversationRequest | 
     model: value.model,
     cloudEnabled: value.cloudEnabled,
     text,
+    reasoning: value.reasoning,
   };
 }
 
@@ -399,7 +533,7 @@ export function parseConversationResult(value: unknown): ConversationResult | nu
     }
     return { ok: false, code: value.code as ConversationCode, detail: value.detail };
   }
-  if (!hasExactKeys(value, ["ok", "provider", "model", "text", "usage"])) {
+  if (!hasExactKeys(value, ["ok", "provider", "model", "text", "usage", "timings", "reasoning"])) {
     return null;
   }
   if (value.ok !== true || !isProvider(value.provider) || typeof value.model !== "string" || !MODEL_ID.test(value.model)) {
@@ -412,12 +546,22 @@ export function parseConversationResult(value: unknown): ConversationResult | nu
   if (value.usage !== null && usage === null) {
     return null;
   }
+  const timings = parseTimings(value.timings);
+  if (timings === undefined) {
+    return null;
+  }
+  const reasoning = parseReasoningOutcome(value.reasoning);
+  if (reasoning === undefined) {
+    return null;
+  }
   return {
     ok: true,
     provider: value.provider,
     model: value.model,
     text: value.text,
     usage,
+    timings,
+    reasoning,
   };
 }
 
@@ -459,8 +603,14 @@ export function parseConversationStreamLine(value: unknown): ConversationStreamL
   if (seq === null) {
     return null;
   }
+  if (value.type === "status") {
+    if (!hasExactKeys(value, ["type", "seq", "phase"]) || value.phase !== "thinking") {
+      return null;
+    }
+    return { kind: "status", seq, phase: "thinking" };
+  }
   if (value.type === "done") {
-    if (!hasExactKeys(value, ["type", "seq", "provider", "model", "text", "usage"])) {
+    if (!hasExactKeys(value, ["type", "seq", "provider", "model", "text", "usage", "timings", "reasoning"])) {
       return null;
     }
     const result = parseConversationResult({
@@ -469,6 +619,8 @@ export function parseConversationStreamLine(value: unknown): ConversationStreamL
       model: value.model,
       text: value.text,
       usage: value.usage,
+      timings: value.timings,
+      reasoning: value.reasoning,
     });
     if (!result || !result.ok) {
       return null;

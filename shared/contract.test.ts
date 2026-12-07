@@ -108,6 +108,8 @@ describe("IpcChannel", () => {
       "eva:tts:save-preferences",
       "eva:audio:get-device-preferences",
       "eva:audio:save-device-preferences",
+      "eva:reasoning:get-preferences",
+      "eva:reasoning:save-preferences",
     ]);
   });
 });
@@ -120,7 +122,7 @@ describe("conversation contract", () => {
     reachable: true,
     configured: true,
     detail: "Local models stay on this machine.",
-    models: [{ id: "llama3.2", label: "llama3.2" }],
+    models: [{ id: "llama3.2", label: "llama3.2", reasoning: "optional" }],
   };
   const openai = {
     ...provider,
@@ -128,7 +130,7 @@ describe("conversation contract", () => {
     label: "OpenAI",
     local: false,
     reachable: true,
-    models: [{ id: "gpt-4o-mini", label: "GPT-4o mini" }],
+    models: [{ id: "gpt-4o-mini", label: "GPT-4o mini", reasoning: "unsupported" }],
   };
 
   it("accepts a catalog and rejects a credential-shaped extra field", () => {
@@ -165,12 +167,21 @@ describe("conversation contract", () => {
       model: "gpt-4o-mini",
       cloudEnabled: false,
       text: "Hello",
+      reasoning: "off",
     })).toEqual({
       provider: "openai",
       model: "gpt-4o-mini",
       cloudEnabled: false,
       text: "Hello",
+      reasoning: "off",
     });
+    expect(parseConversationRequest({
+      provider: "ollama",
+      model: "qwen3.5:9b",
+      cloudEnabled: false,
+      text: "Hello",
+      reasoning: "sideways",
+    })).toBeNull();
   });
 
   it("parses usage and a redacted failure", () => {
@@ -180,6 +191,8 @@ describe("conversation contract", () => {
       model: "gpt-4o-mini",
       text: "Hello.",
       usage: { promptTokens: 3, completionTokens: 4, estimatedUsd: 0.01 },
+      timings: null,
+      reasoning: null,
     })).toMatchObject({ ok: true, usage: { estimatedUsd: 0.01 } });
     expect(parseConversationResult({
       ok: false,
@@ -208,7 +221,20 @@ describe("conversation contract", () => {
       model: "llama3.2",
       text: "Hello",
       usage: { promptTokens: 4, completionTokens: 2, estimatedUsd: null },
+      timings: null,
+      reasoning: null,
     })).toMatchObject({ kind: "done", result: { text: "Hello" } });
+    expect(parseConversationStreamLine({
+      type: "status",
+      seq: 1,
+      phase: "thinking",
+    })).toEqual({ kind: "status", seq: 1, phase: "thinking" });
+    expect(parseConversationStreamLine({
+      type: "status",
+      seq: 1,
+      phase: "thinking",
+      text: "secret-reasoning-trace",
+    })).toBeNull();
     expect(parseConversationStreamLine({
       type: "error",
       seq: 3,
