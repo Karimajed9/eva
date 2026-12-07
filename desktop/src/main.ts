@@ -98,6 +98,7 @@ async function bootstrap(): Promise<void> {
     preferencesPath: path.join(app.getPath("userData"), "speech-preferences.json"),
     ttsPreferencesPath: path.join(app.getPath("userData"), "tts-preferences.json"),
     audioDevicePreferencesPath: path.join(app.getPath("userData"), "audio-device-preferences.json"),
+    reasoningPreferencesPath: path.join(app.getPath("userData"), "reasoning-preferences.json"),
   });
 
   try {

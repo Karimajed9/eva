@@ -2,7 +2,7 @@ import {
   failureFromCore,
   loopbackUrl,
   parseConversationStreamLine,
-  type ConversationDelta,
+  type ConversationUpdate,
   type ConversationFailure,
   type ConversationResult,
 } from "../../shared/contract";
@@ -67,7 +67,7 @@ const INCOMPLETE = {
 };
 
 export async function streamCore(
-  input: CoreCall & { onDelta: (delta: ConversationDelta) => void },
+  input: CoreCall & { onDelta: (event: ConversationUpdate) => void },
 ): Promise<ConversationResult> {
   if (input.port === null || input.token.length === 0) {
     return { ok: false, code: "unavailable", detail: "The local core is not running." };
@@ -148,6 +148,8 @@ export async function streamCore(
         expected += 1;
         if (parsed.kind === "delta") {
           input.onDelta({ type: "delta", seq: parsed.seq, text: parsed.text });
+        } else if (parsed.kind === "status") {
+          input.onDelta({ type: "status", seq: parsed.seq, phase: "thinking" });
         } else if (parsed.kind === "error") {
           await reader.cancel();
           return {

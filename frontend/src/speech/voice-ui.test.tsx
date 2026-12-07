@@ -82,7 +82,7 @@ function install(options: {
         reachable: true,
         configured: true,
         detail: "Local models stay on this machine.",
-        models: [{ id: "llama3.2", label: "llama3.2" }],
+        models: [{ id: "llama3.2", label: "llama3.2", reasoning: "optional" }],
       }],
     }),
     sendConversation: async (request) => {
@@ -93,6 +93,8 @@ function install(options: {
         model: request.model,
         text: options.text ?? "Hello from EVA. This is the second sentence for playback today.",
         usage: null,
+        timings: null,
+        reasoning: null,
       };
     },
     resetConversation: async () => ({ messages: [], providers: [] }),
@@ -116,6 +118,8 @@ function install(options: {
     cancelTts: async () => {},
     getAudioDevicePreferences: async () => ({ inputDeviceId: "default", outputDeviceId: "default" }),
     saveAudioDevicePreferences: async (preferences) => preferences,
+    getReasoningPreferences: async () => ({ version: 1 as const, byModel: {} }),
+    saveReasoningPreferences: async (preferences) => preferences,
   };
   return { sent, spoken };
 }
@@ -210,6 +214,8 @@ describe("local speech playback", () => {
           model: request.model,
           text: `${first} ${second}`,
           usage: null,
+          timings: null,
+          reasoning: null,
         });
         queueMicrotask(() => {
           gate.emit({ type: "delta", seq: 1, text: `${first} ` });

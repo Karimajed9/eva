@@ -4,7 +4,7 @@ import {
   parseAppInfo,
   parseBackendStatus,
   parseCatalogResult,
-  parseConversationDelta,
+  parseConversationStreamLine,
   parseConversationRequest,
   parseConversationResult,
   parseSpeechResult,
@@ -12,7 +12,7 @@ import {
   type AppInfo,
   type BackendStatus,
   type CatalogResult,
-  type ConversationDelta,
+  type ConversationUpdate,
   type ConversationRequest,
   type ConversationResult,
   type SpeechResult,
@@ -25,6 +25,11 @@ import {
   type SpeechPreferences,
 } from "../../shared/speech-preferences";
 import { isRecord } from "../../shared/contract";
+import {
+  emptyReasoningPreferences,
+  parseReasoningPreferences,
+  type ReasoningPreferences,
+} from "../../shared/reasoning-preferences";
 import {
   parseTtsFailure,
   parseTtsRequest,
@@ -202,14 +207,31 @@ const eva = {
     }
     return parsed;
   },
-  subscribeConversation(listener: (delta: ConversationDelta) => void): () => void {
+  async getReasoningPreferences(): Promise<ReasoningPreferences> {
+    return parseReasoningPreferences(await ipcRenderer.invoke(IpcChannel.getReasoningPreferences))
+      ?? { ...emptyReasoningPreferences, byModel: {} };
+  },
+  async saveReasoningPreferences(preferences: ReasoningPreferences): Promise<ReasoningPreferences> {
+    const accepted = parseReasoningPreferences(preferences);
+    if (!accepted) {
+      throw new Error("Invalid reasoning settings.");
+    }
+    const parsed = parseReasoningPreferences(await ipcRenderer.invoke(IpcChannel.saveReasoningPreferences, accepted));
+    if (!parsed) {
+      throw new Error("Invalid reasoning settings.");
+    }
+    return parsed;
+  },
+  subscribeConversation(listener: (event: ConversationUpdate) => void): () => void {
     if (typeof listener !== "function") {
       throw new Error("Conversation listener must be a function.");
     }
     const wrapped = (_event: IpcRendererEvent, payload: unknown) => {
-      const parsed = parseConversationDelta(payload);
-      if (parsed) {
-        listener(parsed);
+      const parsed = parseConversationStreamLine(payload);
+      if (parsed?.kind === "delta") {
+        listener({ type: "delta", seq: parsed.seq, text: parsed.text });
+      } else if (parsed?.kind === "status") {
+        listener({ type: "status", seq: parsed.seq, phase: "thinking" });
       }
     };
     ipcRenderer.on(IpcChannel.conversationEvent, wrapped);

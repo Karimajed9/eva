@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { callCore, streamCore } from "./core-request";
-import type { ConversationDelta } from "../../shared/contract";
+import type { ConversationUpdate } from "../../shared/contract";
 
 function ndjson(parts: string[], status = 200): Response {
   const stream = new ReadableStream({
@@ -77,22 +77,24 @@ describe("callCore", () => {
 
 describe("streamCore", () => {
   it("forwards each new chunk once and returns the finished reply", async () => {
-    const deltas: ConversationDelta[] = [];
+    const events: ConversationUpdate[] = [];
     const result = await streamCore({
       port: 17341,
       token: "unit-test-credential",
       path: "/api/conversation",
       method: "POST",
       body: { provider: "ollama", model: "llama3.2", cloudEnabled: false, text: "Hi" },
-      onDelta: (delta) => deltas.push(delta),
+      onDelta: (event) => events.push(event),
       fetchImpl: (async () => ndjson([
         "{\"type\":\"delta\",\"seq\":1,\"text\":\"He\"}\n",
-        "{\"type\":\"delta\",\"seq\":1,\"text\":\"NO\"}\n{\"type\":\"delta\",\"seq\":2,\"text\":\"llo\"}",
-        "\n{\"type\":\"done\",\"seq\":3,\"provider\":\"ollama\",\"model\":\"llama3.2\",\"text\":\"Hello\",\"usage\":{\"promptTokens\":4,\"completionTokens\":2,\"estimatedUsd\":null}}\n",
+        "{\"type\":\"delta\",\"seq\":1,\"text\":\"NO\"}\n{\"type\":\"status\",\"seq\":2,\"phase\":\"thinking\"}\n{\"type\":\"delta\",\"seq\":3,\"text\":\"llo\"}",
+        "\n{\"type\":\"done\",\"seq\":4,\"provider\":\"ollama\",\"model\":\"llama3.2\",\"text\":\"Hello\",\"usage\":{\"promptTokens\":4,\"completionTokens\":2,\"estimatedUsd\":null},\"timings\":null,\"reasoning\":null}\n",
       ])) as typeof fetch,
     });
 
-    expect(deltas.map((delta) => delta.text)).toEqual(["He", "llo"]);
+    expect(events.filter((event) => event.type === "delta").map((event) => event.text)).toEqual(["He", "llo"]);
+    expect(events).toContainEqual({ type: "status", seq: 2, phase: "thinking" });
+    expect(JSON.stringify(events)).not.toContain("secret");
     expect(result).toMatchObject({ ok: true, text: "Hello", usage: { promptTokens: 4, completionTokens: 2 } });
   });
 

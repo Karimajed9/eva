@@ -47,7 +47,7 @@ function install() {
         reachable: true,
         configured: true,
         detail: "Local models stay on this machine.",
-        models: [{ id: "llama3.2", label: "llama3.2" }],
+        models: [{ id: "llama3.2", label: "llama3.2", reasoning: "optional" }],
       }],
     }),
     sendConversation: async () => ({ ok: false as const, code: "invalid" as const, detail: "no" }),
@@ -72,6 +72,8 @@ function install() {
       saved.push(preferences);
       return preferences;
     },
+    getReasoningPreferences: async () => ({ version: 1 as const, byModel: {} }),
+    saveReasoningPreferences: async (preferences) => preferences,
   };
   setAudioDevicePorts(() => ({
     enumerate: async () => [

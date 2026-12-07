@@ -6,7 +6,7 @@ import {
   loopbackUrl,
   parseHealthPayload,
   type BackendStatus,
-  type ConversationDelta,
+  type ConversationUpdate,
   type ConversationFailure,
   type ConversationResult,
   type SpeechResult,
@@ -136,7 +136,7 @@ export class BackendManager {
     });
   }
 
-  streamConversation(body: unknown, onDelta: (delta: ConversationDelta) => void): Promise<ConversationResult> {
+  streamConversation(body: unknown, onDelta: (event: ConversationUpdate) => void): Promise<ConversationResult> {
     const controller = new AbortController();
     this.abortActiveStream();
     this.activeStream = controller;

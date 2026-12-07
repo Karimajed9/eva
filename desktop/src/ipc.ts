@@ -15,6 +15,8 @@ import { parseAudioDevicePreferences } from "../../shared/audio-device-preferenc
 import { parseTtsPreferences } from "../../shared/tts-preferences";
 import type { BackendManager } from "./backend-manager";
 import { readAudioDevicePreferences, writeAudioDevicePreferences } from "./audio-device-preferences";
+import { readReasoningPreferences, writeReasoningPreferences } from "./reasoning-preferences";
+import { parseReasoningPreferences } from "../../shared/reasoning-preferences";
 import { readSpeechPreferences, writeSpeechPreferences } from "./speech-preferences";
 import { readTtsPreferences, writeTtsPreferences } from "./tts-preferences";
 import { isTrustedRendererUrl, type RendererTrustOptions } from "./trusted-renderer";
@@ -25,6 +27,7 @@ export interface IpcOptions extends RendererTrustOptions {
   preferencesPath: string;
   ttsPreferencesPath: string;
   audioDevicePreferencesPath: string;
+  reasoningPreferencesPath: string;
 }
 
 export function registerIpc(manager: BackendManager, options: IpcOptions): void {
@@ -183,6 +186,21 @@ export function registerIpc(manager: BackendManager, options: IpcOptions): void 
       throw new Error("Invalid audio device settings.");
     }
     await writeAudioDevicePreferences(options.audioDevicePreferencesPath, preferences);
+    return preferences;
+  });
+
+  ipcMain.handle(IpcChannel.getReasoningPreferences, async (event) => {
+    assertTrustedSender(event, options);
+    return readReasoningPreferences(options.reasoningPreferencesPath);
+  });
+
+  ipcMain.handle(IpcChannel.saveReasoningPreferences, async (event, payload: unknown) => {
+    assertTrustedSender(event, options);
+    const preferences = parseReasoningPreferences(payload);
+    if (!preferences) {
+      throw new Error("Invalid reasoning settings.");
+    }
+    await writeReasoningPreferences(options.reasoningPreferencesPath, preferences);
     return preferences;
   });
 }

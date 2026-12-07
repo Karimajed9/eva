@@ -45,7 +45,7 @@ function install(options: {
           reachable: true,
           configured: true,
           detail: "Local models stay on this machine.",
-          models: [{ id: "llama3.2", label: "llama3.2" }],
+          models: [{ id: "llama3.2", label: "llama3.2", reasoning: "optional" }],
         },
         {
           id: "openai",
@@ -54,7 +54,7 @@ function install(options: {
           reachable: true,
           configured: false,
           detail: "Cloud replies leave this machine.",
-          models: [{ id: "gpt-4o-mini", label: "GPT-4o mini" }],
+          models: [{ id: "gpt-4o-mini", label: "GPT-4o mini", reasoning: "unsupported" }],
         },
       ],
     }),
@@ -66,6 +66,8 @@ function install(options: {
         model: request.model,
         text: "Hello from EVA.",
         usage: { promptTokens: 1, completionTokens: 1, estimatedUsd: null },
+        timings: null,
+        reasoning: null,
       };
     },
     resetConversation: async () => ({ messages: [], providers: [] }),
@@ -112,6 +114,8 @@ function install(options: {
     cancelTts: async () => {},
     getAudioDevicePreferences: async () => ({ inputDeviceId: "default", outputDeviceId: "default" }),
     saveAudioDevicePreferences: async (preferences) => preferences,
+    getReasoningPreferences: async () => ({ version: 1 as const, byModel: {} }),
+    saveReasoningPreferences: async (preferences) => preferences,
   };
   return { sent, cancelled };
 }

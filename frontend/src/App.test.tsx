@@ -42,7 +42,7 @@ function catalog(reachable = true): ConversationCatalog {
         detail: reachable
           ? "Local models stay on this machine."
           : "Ollama is not running. EVA will not download a model.",
-        models: reachable ? [{ id: "llama3.2", label: "llama3.2" }] : [],
+        models: reachable ? [{ id: "llama3.2", label: "llama3.2", reasoning: "optional" as const }] : [],
       },
       {
         id: "openai",
@@ -51,7 +51,7 @@ function catalog(reachable = true): ConversationCatalog {
         reachable: true,
         configured: false,
         detail: "Cloud replies leave this machine.",
-        models: [{ id: "gpt-4o-mini", label: "GPT-4o mini" }],
+        models: [{ id: "gpt-4o-mini", label: "GPT-4o mini", reasoning: "unsupported" as const }],
       },
     ],
   };
@@ -66,6 +66,8 @@ function reply(request: ConversationRequest, text = "Hello from EVA."): Conversa
     usage: request.provider === "openai"
       ? { promptTokens: 12, completionTokens: 8, estimatedUsd: 0.0002 }
       : { promptTokens: 12, completionTokens: 8, estimatedUsd: null },
+    timings: null,
+    reasoning: null,
   };
 }
 
@@ -119,6 +121,8 @@ function installBridge(options: {
     cancelTts: async () => {},
     getAudioDevicePreferences: async () => ({ inputDeviceId: "default", outputDeviceId: "default" }),
     saveAudioDevicePreferences: async (preferences) => preferences,
+    getReasoningPreferences: async () => ({ version: 1 as const, byModel: {} }),
+    saveReasoningPreferences: async (preferences) => preferences,
   };
   return tracker;
 }
@@ -226,6 +230,8 @@ describe("EVA interface", () => {
       cancelTts: async () => {},
       getAudioDevicePreferences: async () => ({ inputDeviceId: "default", outputDeviceId: "default" }),
       saveAudioDevicePreferences: async (preferences) => preferences,
+      getReasoningPreferences: async () => ({ version: 1 as const, byModel: {} }),
+      saveReasoningPreferences: async (preferences) => preferences,
     };
 
     render(<App />);
@@ -306,10 +312,10 @@ describe("EVA interface", () => {
     source.providers[1] = {
       ...source.providers[1],
       models: [
-        { id: "gpt-4o-mini", label: "GPT-4o mini" },
-        { id: "gpt-4o", label: "GPT-4o" },
-        { id: "gpt-4.1-mini", label: "GPT-4.1 mini" },
-        { id: "gpt-6-luna", label: "GPT-6 Luna" },
+        { id: "gpt-4o-mini", label: "GPT-4o mini", reasoning: "unsupported" },
+        { id: "gpt-4o", label: "GPT-4o", reasoning: "unsupported" },
+        { id: "gpt-4.1-mini", label: "GPT-4.1 mini", reasoning: "unsupported" },
+        { id: "gpt-6-luna", label: "GPT-6 Luna", reasoning: "unsupported" },
       ],
     };
     const tracker = installBridge({ catalog: source });
@@ -389,7 +395,7 @@ describe("EVA interface", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(tracker.cancelled).toBe(1);
     await act(async () => {
-      finish(reply({ provider: "ollama", model: "llama3.2", cloudEnabled: false, text: "Wait for this" }, "Too late"));
+      finish(reply({ provider: "ollama", model: "llama3.2", cloudEnabled: false, text: "Wait for this", reasoning: "off" }, "Too late"));
     });
     expect(await screen.findByText("Wait for this")).toBeInTheDocument();
     expect(screen.queryByText("Too late")).not.toBeInTheDocument();
@@ -613,7 +619,7 @@ describe("EVA interface", () => {
     scroll.grow(1200);
     await act(async () => {
       finish(reply(
-        { provider: "ollama", model: "llama3.2", cloudEnabled: false, text: "Follow this" },
+        { provider: "ollama", model: "llama3.2", cloudEnabled: false, text: "Follow this", reasoning: "off" },
         "Hello from EVA. Still writing. Done.",
       ));
     });
@@ -625,6 +631,99 @@ describe("EVA interface", () => {
     expect(tracker.sent).toHaveLength(2);
     expect(scroll.top).toBe(scroll.bottom);
     expect(screen.queryByRole("button", { name: "Scroll to bottom" })).not.toBeInTheDocument();
+  });
+
+  it("shows thinking from a provider event and keeps reasoning settings per model", async () => {
+    const saved: Array<{ version: 1; byModel: Record<string, string> }> = [];
+    let emit: (event: { type: "status"; seq: number; phase: "thinking" } | { type: "delta"; seq: number; text: string }) => void = () => {};
+    let finish: (result: ConversationResult) => void = () => {};
+    const source = catalog();
+    source.providers[0] = {
+      ...source.providers[0],
+      models: [
+        { id: "qwen3.5:9b", label: "qwen3.5:9b", reasoning: "optional" },
+        { id: "llama3.2:3b", label: "llama3.2:3b", reasoning: "unsupported" },
+        { id: "level-model", label: "level-model", reasoning: "required" },
+      ],
+    };
+    const tracker = installBridge({
+      catalog: source,
+      send: (request) => new Promise((resolve) => {
+        finish = resolve;
+        void request;
+      }),
+    });
+    window.eva = {
+      ...window.eva!,
+      getReasoningPreferences: async () => ({ version: 1 as const, byModel: { "qwen3.5:9b": "on" as const } }),
+      saveReasoningPreferences: async (preferences) => {
+        saved.push(preferences);
+        return preferences;
+      },
+      subscribeConversation: (listener) => {
+        emit = listener;
+        return () => {
+          emit = () => {};
+        };
+      },
+    };
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("active-provider")).toHaveTextContent(/local · ollama/i));
+    showProvider();
+    await waitFor(() => expect(screen.getByLabelText("Reasoning mode")).toHaveValue("on"));
+    fireEvent.change(screen.getByLabelText("Reasoning mode"), { target: { value: "off" } });
+    await waitFor(() => expect(saved.at(-1)?.byModel["qwen3.5:9b"]).toBe("off"));
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Hey" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(tracker.sent).toHaveLength(1));
+    expect(tracker.sent[0]?.reasoning).toBe("off");
+    await waitFor(() => expect(screen.getByTestId("ai-orb")).toHaveAttribute("data-phase", "processing"));
+    fireEvent.change(screen.getByLabelText("Reasoning mode"), { target: { value: "default" } });
+    act(() => {
+      emit({ type: "status", seq: 1, phase: "thinking" });
+    });
+    expect(screen.getByTestId("ai-orb")).toHaveAttribute("data-phase", "thinking");
+    expect(screen.getByText("Thinking.")).toBeInTheDocument();
+    expect(screen.queryByText(/secret-reasoning-trace/)).not.toBeInTheDocument();
+    act(() => {
+      emit({ type: "delta", seq: 2, text: "Hello" });
+    });
+    expect(screen.getByTestId("ai-orb")).toHaveAttribute("data-phase", "responding");
+    expect(screen.getByText("Generating a reply.")).toBeInTheDocument();
+    await act(async () => {
+      finish({
+        ok: true,
+        provider: "ollama",
+        model: "qwen3.5:9b",
+        text: "Hello",
+        usage: { promptTokens: 499, completionTokens: 20, estimatedUsd: null },
+        timings: {
+          loadMs: 5,
+          promptTokens: 499,
+          promptEvalMs: 70,
+          firstVisibleMs: 120,
+          generatedTokens: 20,
+          generationMs: 300,
+          tokensPerSecond: 66.7,
+          totalMs: 400,
+          reasoned: false,
+        },
+        reasoning: { requested: "off", applied: "off", notice: null },
+      });
+    });
+    expect(screen.getByTestId("usage")).toHaveTextContent("20 generated tokens");
+    expect(screen.getByTestId("usage")).toHaveAttribute("title", expect.stringContaining("first word 120 ms"));
+    expect(screen.queryByLabelText("Reasoning mode")).toHaveValue("default");
+
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "llama3.2:3b" } });
+    expect(screen.getByLabelText("Reasoning mode")).toBeDisabled();
+    expect(screen.getByTestId("reasoning-hint")).toHaveTextContent(/does not reason/i);
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "level-model" } });
+    expect(screen.getByRole("option", { name: "Fast conversation — Off" })).toBeDisabled();
+    expect(screen.getByTestId("reasoning-hint")).toHaveTextContent(/cannot turn reasoning off/i);
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen3.5:9b" } });
+    expect(screen.getByLabelText("Reasoning mode")).toHaveValue("default");
+    expect(saved.at(-1)?.byModel["llama3.2:3b"]).toBeUndefined();
   });
 
   it("clears the transcript when a new conversation starts", async () => {

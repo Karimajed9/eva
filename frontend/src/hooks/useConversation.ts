@@ -2,15 +2,19 @@ import { useEffect, useRef, useState } from "react";
 import type {
   BackendState,
   ConversationCatalog,
-  ConversationDelta,
   ConversationMessage,
   ConversationProvider,
   ConversationProviderStatus,
+  ConversationTimings,
+  ConversationUpdate,
   ConversationUsage,
+  ReasoningControl,
+  ReasoningMode,
 } from "../../../shared/contract";
+import { effectiveReasoning, reasoningPreferenceNotice } from "../../../shared/reasoning-preferences";
 
 export type PanelPhase = "loading" | "generating" | "error" | "disconnected" | "idle";
-export type OrbPhase = "idle" | "processing" | "responding" | "error" | "recording" | "preparing" | "speaking";
+export type OrbPhase = "idle" | "processing" | "thinking" | "responding" | "error" | "recording" | "preparing" | "speaking";
 
 const bridgeDetail = "Desktop bridge unavailable. Launch EVA with the Electron shell.";
 const cloudDefaultModel = "gpt-6-luna";
@@ -32,8 +36,13 @@ export interface ConversationView {
   model: string;
   cloudEnabled: boolean;
   usage: ConversationUsage | null;
+  timings: ConversationTimings | null;
+  reasoningMode: ReasoningMode;
+  reasoningControl: ReasoningControl;
+  reasoningHint: string | null;
   setProvider: (provider: ConversationProvider) => void;
   setModel: (model: string) => void;
+  setReasoningMode: (mode: ReasoningMode) => void;
   setCloudEnabled: (enabled: boolean) => void;
   send: (text: string) => Promise<boolean>;
   reset: () => Promise<void>;
@@ -51,6 +60,12 @@ export function useConversation(coreState: BackendState): ConversationView {
   const [model, setModel] = useState("");
   const [cloudEnabled, setCloudEnabled] = useState(false);
   const [usage, setUsage] = useState<ConversationUsage | null>(null);
+  const [timings, setTimings] = useState<ConversationTimings | null>(null);
+  const [reasoningByModel, setReasoningByModel] = useState<Record<string, ReasoningMode>>({});
+  const selectedModels = providers.find((item) => item.id === provider)?.models ?? [];
+  const reasoningControl: ReasoningControl = selectedModels.find((item) => item.id === model)?.reasoning ?? "unknown";
+  const reasoningMode = effectiveReasoning(reasoningByModel[model], reasoningControl);
+  const reasoningHint = provider === "ollama" ? reasoningPreferenceNotice(reasoningControl) : null;
   const generation = useRef(0);
   const sending = useRef(false);
   const loaded = useRef(false);
@@ -126,12 +141,39 @@ export function useConversation(coreState: BackendState): ConversationView {
     if (!api) {
       return;
     }
-    return api.subscribeConversation((delta: ConversationDelta) => {
-      if (!provisional.current || delta.seq <= lastSeq.current) {
+    let active = true;
+    void api.getReasoningPreferences().then((stored) => {
+      if (active) {
+        setReasoningByModel(stored.byModel);
+      }
+    }).catch(() => {
+      if (active) {
+        setReasoningByModel({});
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const api = window.eva;
+    if (!api) {
+      return;
+    }
+    return api.subscribeConversation((event: ConversationUpdate) => {
+      if (!provisional.current || event.seq <= lastSeq.current) {
         return;
       }
-      lastSeq.current = delta.seq;
+      lastSeq.current = event.seq;
+      if (event.type === "status") {
+        setOrb("thinking");
+        setDetail("Thinking.");
+        return;
+      }
       setOrb("responding");
+      setDetail("Generating a reply.");
+      const delta = event;
       setMessages((current) => {
         const next = current.slice();
         const last = next[next.length - 1];
@@ -244,13 +286,16 @@ export function useConversation(coreState: BackendState): ConversationView {
     setMessages((current) => [...current, { role: "user", text: trimmed, status: "complete" }]);
     setPhase("generating");
     setOrb("processing");
-    setDetail("EVA is writing a reply.");
+    setDetail("Waiting for the model.");
+    setTimings(null);
+    const requestedReasoning = reasoningMode;
     try {
       const result = await api.sendConversation({
         provider,
         model,
         cloudEnabled: provider === "openai" && cloudEnabled,
         text: trimmed,
+        reasoning: requestedReasoning,
       });
       if (requestId !== generation.current) {
         return true;
@@ -283,9 +328,11 @@ export function useConversation(coreState: BackendState): ConversationView {
         return next;
       });
       setUsage(result.usage);
+      setTimings(result.timings);
       setPhase("idle");
       setOrb("idle");
-      setDetail(provider === "openai" ? "Replied through OpenAI." : "Replied locally.");
+      const base = provider === "openai" ? "Replied through OpenAI." : "Replied locally.";
+      setDetail(result.reasoning?.notice ? `${base} ${result.reasoning.notice}` : base);
       return true;
     } catch {
       if (requestId !== generation.current) {
@@ -309,6 +356,7 @@ export function useConversation(coreState: BackendState): ConversationView {
     provisional.current = false;
     setMessages([]);
     setUsage(null);
+    setTimings(null);
     setOrb("idle");
     if (!api) {
       return;
@@ -322,6 +370,27 @@ export function useConversation(coreState: BackendState): ConversationView {
       setPhase("error");
       setDetail("The conversation could not be reset.");
     }
+  }
+
+  function setReasoningMode(mode: ReasoningMode): void {
+    if (provider !== "ollama" || reasoningControl === "unsupported" || model.length === 0 || mode === reasoningByModel[model]) {
+      return;
+    }
+    const previous = reasoningByModel;
+    const next = { ...reasoningByModel, [model]: mode };
+    setReasoningByModel(next);
+    const api = window.eva;
+    if (!api) {
+      return;
+    }
+    void api.saveReasoningPreferences({ version: 1, byModel: next }).then((stored) => {
+      setReasoningByModel(stored.byModel);
+    }).catch(() => {
+      setReasoningByModel(previous);
+      if (!sending.current) {
+        setDetail("The reasoning setting could not be saved.");
+      }
+    });
   }
 
   function cancel(): void {
@@ -356,8 +425,13 @@ export function useConversation(coreState: BackendState): ConversationView {
     model,
     cloudEnabled,
     usage,
+    timings,
+    reasoningMode,
+    reasoningControl,
+    reasoningHint,
     setProvider,
     setModel,
+    setReasoningMode,
     setCloudEnabled,
     send,
     reset,
