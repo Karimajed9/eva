@@ -17,6 +17,11 @@ const ABBREVIATIONS = new Set([
 
 /** One Kokoro request stays at or under this length. */
 export const MAX_SEGMENT_CHARS = 500;
+/**
+ * The first spoken segment may end at a confirmed clause once it reaches this length.
+ * Later segments stay on sentence boundaries.
+ */
+export const FIRST_CLAUSE_CHARS = 80;
 /** Fragments shorter than this stay held so they can join a neighbor. */
 export const SHORT_FRAGMENT_CHARS = 40;
 
@@ -77,6 +82,30 @@ export function segmentsOfSpoken(spoken: string): string[] {
 }
 
 /**
+ * Prefix of the first sentence that can be spoken early.
+ * The clause mark must already be followed by the start of the next word, so a comma
+ * still arriving in the next delta, a thousands separator, or a time cannot split the phrase.
+ * Returns null when the first sentence has no safe clause at or after FIRST_CLAUSE_CHARS.
+ */
+export function firstClausePrefix(trimmed: string): string | null {
+  const limit = firstSentenceLimit(trimmed);
+  for (let index = 0; index < limit; index += 1) {
+    const mark = trimmed[index];
+    if (mark !== "," && mark !== ";" && mark !== ":") {
+      continue;
+    }
+    if (!clauseReady(trimmed, index)) {
+      continue;
+    }
+    const left = trimmed.slice(0, index + 1).trim();
+    if (left.length >= FIRST_CLAUSE_CHARS && left.length <= MAX_SEGMENT_CHARS) {
+      return left;
+    }
+  }
+  return null;
+}
+
+/**
  * Complete sentences that can be spoken now.
  * A sentence is released when its closing punctuation arrives, including a short one.
  * The unfinished tail stays held. A sentence is split only after MAX_SEGMENT_CHARS,
@@ -109,6 +138,63 @@ function splitSentences(spoken: string): { complete: string[]; tail: string } {
     }
   }
   return { complete, tail: spoken.slice(start).trim() };
+}
+
+function firstSentenceLimit(spoken: string): number {
+  for (let index = 0; index < spoken.length; index += 1) {
+    const mark = spoken[index];
+    if ((mark === "." || mark === "!" || mark === "?") && boundary(spoken, index)) {
+      return index;
+    }
+  }
+  return spoken.length;
+}
+
+function clauseReady(text: string, index: number): boolean {
+  const mark = text[index];
+  const token = followingToken(text, index);
+  if (token === null) {
+    return false;
+  }
+  const previous = text[index - 1];
+  if (digit(previous) && (mark === ":" || digit(token[0]))) {
+    return false;
+  }
+  if (mark === ":" && urlSchemeBefore(text, index)) {
+    return false;
+  }
+  if (mark === "," && abbreviationBefore(text, index)) {
+    return false;
+  }
+  return true;
+}
+
+function followingToken(text: string, index: number): string | null {
+  let cursor = index + 1;
+  if (cursor >= text.length || !/\s/u.test(text[cursor] ?? "")) {
+    return null;
+  }
+  while (cursor < text.length && /\s/u.test(text[cursor] ?? "")) {
+    cursor += 1;
+  }
+  if (cursor >= text.length) {
+    return null;
+  }
+  return text.slice(cursor);
+}
+
+function abbreviationBefore(text: string, index: number): boolean {
+  let start = index - 1;
+  while (start >= 0 && /[A-Za-z.]/u.test(text[start] ?? "")) {
+    start -= 1;
+  }
+  const word = text.slice(start + 1, index).toLowerCase();
+  return ABBREVIATIONS.has(word) || ABBREVIATIONS.has(word.replace(/\.$/u, ""));
+}
+
+function urlSchemeBefore(text: string, index: number): boolean {
+  const window = text.slice(Math.max(0, index - 8), index).toLowerCase();
+  return window.endsWith("http") || window.endsWith("https") || window.endsWith("mailto");
 }
 
 function boundary(text: string, index: number): boolean {

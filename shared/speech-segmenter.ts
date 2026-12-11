@@ -1,4 +1,4 @@
-import { segmentsOfSpoken, spokenText, stableSpokenSegments } from "./spoken-text";
+import { firstClausePrefix, segmentsOfSpoken, spokenText, stableSpokenSegments } from "./spoken-text";
 
 /**
  * Working copy of text that is not yet spoken.
@@ -24,6 +24,7 @@ export const OPENING_HOLD_MS = 700;
  * Turns a growing assistant reply into ordered speech segments.
  * Incomplete markdown and links stay buffered.
  * A normal finished sentence is available immediately.
+ * The first segment may instead end at a confirmed clause once it is long enough.
  * A very short opening sentence waits for the next sentence, releaseOpening, or a flush.
  */
 export interface SpeechSegment {
@@ -223,6 +224,14 @@ export class SpeechSegmenter {
     }
     if (opening) {
       return opening;
+    }
+    if (this.nextId === 1) {
+      const trimmed = spoken.trimStart();
+      const clause = firstClausePrefix(trimmed);
+      if (clause && trimmed.startsWith(clause)) {
+        const lead = spoken.length - trimmed.length;
+        return { text: clause, start: lead, end: lead + clause.length };
+      }
     }
     const planned = flush ? segmentsOfSpoken(spoken) : stableSpokenSegments(spoken);
     const text = planned.find((part) => part.length > 0);

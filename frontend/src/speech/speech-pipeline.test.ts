@@ -271,6 +271,53 @@ describe("streaming speech pipeline", () => {
     expect(rig.peakBuffered()).toBeLessThan(8_000);
     expect(rig.phases.some((phase) => /truncated/i.test(phase))).toBe(false);
   });
+
+  it("cancels after the first clause and does not synthesize the remainder", async () => {
+    const clause = "This opening clause is already long enough to speak on its own today without rushing,";
+    const rest = " and the remainder should stay unspoken after cancellation.";
+    let release: (result: TtsResult) => void = () => {};
+    const rig = harness({
+      synthesize: (segment) => new Promise((resolve) => {
+        rig.synthesized.push(segment.text);
+        release = resolve;
+      }),
+      async play() {
+        throw new Error("played after stop");
+      },
+    });
+    rig.pipeline.push(`${clause}${rest}`);
+    await Promise.resolve();
+    expect(rig.synthesized).toEqual([clause]);
+    rig.pipeline.stop();
+    release(ok());
+    await settle(8);
+    expect(rig.played).toHaveLength(0);
+    expect(rig.synthesized).toEqual([clause]);
+    expect(rig.pipeline.trace().some((item) => item.stage === "cancelled")).toBe(true);
+  });
+
+  it("keeps a short remainder and schedules it after the first clause", async () => {
+    const clause = "This opening clause is already long enough to speak on its own today without rushing,";
+    const remainder = "ok.";
+    const later = "The river stays quiet until the evening wind arrives.";
+    const played: Uint8Array[] = [];
+    const rig = harness({
+      async play(audio, onStart, onEnded) {
+        played.push(audio);
+        onStart();
+        onEnded?.();
+      },
+    });
+    rig.pipeline.sync(`${clause} ${remainder} ${later}`);
+    rig.pipeline.finish();
+    await settle(20);
+    expect(rig.synthesized).toEqual([clause, remainder, later]);
+    expect(played).toHaveLength(3);
+    const starts = rig.pipeline.trace().map((item) => item.start);
+    expect(starts[1]).toBeGreaterThan(starts[0] ?? 0);
+    expect(starts[2]).toBeGreaterThan(starts[1] ?? 0);
+    expect(rig.peakBuffered()).toBeLessThan(8_000);
+  });
 });
 
 describe("long streaming replies", () => {
