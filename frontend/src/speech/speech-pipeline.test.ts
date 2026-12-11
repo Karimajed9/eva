@@ -57,6 +57,39 @@ function harness(overrides: Partial<SpeechPipelineDeps> = {}) {
 }
 
 describe("streaming speech pipeline", () => {
+  it("does not synthesize punctuation between paragraphs", async () => {
+    const head = "The valley is quiet today.";
+    const tail = "The road past the ridge is clear.";
+    const finishPlay = {
+      async play(_audio: Uint8Array, onStart: (underrunMs?: number) => void, onEnded?: () => void) {
+        onStart();
+        onEnded?.();
+      },
+    };
+    const rig = harness(finishPlay);
+    rig.pipeline.push(`${head}\n`);
+    await settle();
+    rig.pipeline.push("\n.\n...\n");
+    await settle();
+    rig.pipeline.push(tail);
+    rig.pipeline.finish();
+    await settle();
+    expect(rig.synthesized).toEqual([head, tail]);
+    expect(rig.synthesized.every((part) => /[\p{L}\p{N}]/u.test(part))).toBe(true);
+
+    const listen = harness(finishPlay);
+    listen.pipeline.speakAll(`...\n\n${head}\n\n,\n${tail}\n.`);
+    await settle();
+    expect(listen.synthesized).toEqual([`${head} ${tail}`]);
+    expect(listen.synthesized.every((part) => /[\p{L}\p{N}]/u.test(part))).toBe(true);
+
+    const empty = harness();
+    empty.pipeline.push(".\n...\n,");
+    empty.pipeline.finish();
+    await settle();
+    expect(empty.synthesized).toEqual([]);
+  });
+
   it("synthesizes the first sentence before a second sentence exists", async () => {
     const played: Uint8Array[] = [];
     const rig = harness({

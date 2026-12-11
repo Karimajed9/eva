@@ -80,6 +80,16 @@ class KokoroSpeechEngineTest {
     }
 
     @Test
+    void doesNotStartTheWorkerForPunctuationOnlyText() throws Exception {
+        KokoroSpeechEngine engine = engine();
+        TtsException failure = assertThrows(TtsException.class, () -> engine.synthesize("af_heart", 1.0, "...\n.\n,", "dots-only"));
+        assertEquals("invalid-speech", failure.code());
+        assertEquals(0, engine.launches());
+        assertEquals(java.util.List.of(), SpokenText.segments("...\n.\n,"));
+        engine.close();
+    }
+
+    @Test
     void rejectsAnUnknownVoiceWithoutCallingTheWorker() throws Exception {
         KokoroSpeechEngine engine = engine();
         TtsException failure = assertThrows(TtsException.class, () -> engine.synthesize("af_custom", 1.0, "Hello", "req-x"));

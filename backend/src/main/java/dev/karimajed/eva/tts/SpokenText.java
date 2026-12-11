@@ -45,10 +45,17 @@ public final class SpokenText {
         text = NUMBER.matcher(text).replaceAll("$1, ");
         text = MARKERS.matcher(text).replaceAll("");
         text = text.replaceAll("[ \\t]+\\n", "\n");
-        text = text.replaceAll("\\n{2,}", ". ");
-        text = text.replace('\n', ' ');
+        text = joinParagraphs(text);
         text = text.replaceAll("\\s{2,}", " ").trim();
-        return text;
+        return dropUnspeakable(text);
+    }
+
+    /** True when the text has a letter or digit. Punctuation alone is not speech. */
+    public static boolean speakable(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        return text.codePoints().anyMatch(code -> Character.isLetter(code) || Character.isDigit(code));
     }
 
     public static List<String> segments(String source) {
@@ -65,14 +72,14 @@ public final class SpokenText {
                     index += 1;
                 }
                 String piece = spoken.substring(start, index + 1).trim();
-                if (!piece.isEmpty()) {
+                if (speakable(piece)) {
                     parts.add(piece);
                 }
                 start = index + 1;
             }
         }
         String tail = spoken.substring(start).trim();
-        if (!tail.isEmpty()) {
+        if (speakable(tail)) {
             parts.add(tail);
         }
         List<String> split = new ArrayList<>();
@@ -80,6 +87,72 @@ public final class SpokenText {
             split.addAll(splitLong(part));
         }
         return bound(mergeShort(split));
+    }
+
+    /** A newline after . ! or ? stays one break. Any other newline starts a sentence. */
+    private static String joinParagraphs(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        int index = 0;
+        while (index < text.length()) {
+            char current = text.charAt(index);
+            if (current != '\n') {
+                out.append(current);
+                index += 1;
+                continue;
+            }
+            int end = index + 1;
+            while (end < text.length() && text.charAt(end) == '\n') {
+                end += 1;
+            }
+            char previous = previousGraphic(text, index);
+            if (previous == 0 || previous == '.' || previous == '!' || previous == '?') {
+                out.append(' ');
+            } else {
+                out.append(". ");
+            }
+            index = end;
+        }
+        return out.toString();
+    }
+
+    private static char previousGraphic(String text, int offset) {
+        for (int index = offset - 1; index >= 0; index -= 1) {
+            char current = text.charAt(index);
+            if (current != ' ' && current != '\t') {
+                return current;
+            }
+        }
+        return 0;
+    }
+
+    private static String dropUnspeakable(String spoken) {
+        if (!speakable(spoken)) {
+            return "";
+        }
+        StringBuilder kept = new StringBuilder();
+        int start = 0;
+        for (int index = 0; index < spoken.length(); index += 1) {
+            char mark = spoken.charAt(index);
+            if ((mark == '.' || mark == '!' || mark == '?') && boundary(spoken, index)) {
+                while (index + 1 < spoken.length() && spoken.charAt(index + 1) == '.') {
+                    index += 1;
+                }
+                appendSpeakable(kept, spoken.substring(start, index + 1).trim());
+                start = index + 1;
+            }
+        }
+        appendSpeakable(kept, spoken.substring(start).trim());
+        return kept.toString();
+    }
+
+    private static void appendSpeakable(StringBuilder kept, String piece) {
+        if (!speakable(piece)) {
+            return;
+        }
+        if (!kept.isEmpty()) {
+            kept.append(' ');
+        }
+        kept.append(piece);
     }
 
     private static boolean boundary(String text, int index) {

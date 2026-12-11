@@ -46,8 +46,47 @@ function normalizeSpoken(source: string): string {
   text = text.replace(/^\s*(\d+)[.)]\s+/gm, "$1, ");
   text = text.replace(/[*_~]+/g, "");
   text = text.replace(/[ \t]+\n/g, "\n");
-  text = text.replace(/\n+/g, ". ");
-  return text.replace(/\s{2,}/g, " ").trim();
+  text = joinParagraphs(text);
+  return dropUnspeakable(text.replace(/\s{2,}/g, " ").trim());
+}
+
+/** A segment Kokoro can speak. Punctuation alone is not speech in any language. */
+export function hasSpeakableContent(text: string): boolean {
+  return /[\p{L}\p{N}]/u.test(text);
+}
+
+/**
+ * A newline after . ! or ? is the same sentence break, so it must not add another mark.
+ * A newline after any other character starts a sentence. A run is consumed together.
+ */
+function joinParagraphs(text: string): string {
+  return text.replace(/\n+/g, (_run, offset: number) => {
+    const previous = previousGraphic(text, offset);
+    if (previous === undefined || previous === "." || previous === "!" || previous === "?") {
+      return " ";
+    }
+    return ". ";
+  });
+}
+
+function previousGraphic(text: string, offset: number): string | undefined {
+  let index = offset - 1;
+  while (index >= 0 && (text[index] === " " || text[index] === "\t")) {
+    index -= 1;
+  }
+  return index >= 0 ? text[index] : undefined;
+}
+
+function dropUnspeakable(spoken: string): string {
+  if (!hasSpeakableContent(spoken)) {
+    return "";
+  }
+  const { complete, tail } = splitSentences(spoken);
+  const kept = complete.filter(hasSpeakableContent);
+  if (hasSpeakableContent(tail)) {
+    kept.push(tail);
+  }
+  return kept.join(" ");
 }
 
 export function speakableSegments(source: string): string[] {

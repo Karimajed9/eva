@@ -313,6 +313,66 @@ describe("incremental speech segments", () => {
     expect(segmenter.pull()).toBeNull();
   });
 
+  it("does not speak a blank line or a punctuation-only line", () => {
+    const head = "The valley is quiet today.";
+    const tail = "The road past the ridge is clear.";
+    const segmenter = new SpeechSegmenter();
+    segmenter.append(`${head}\n\n.\n...\n,\n${tail}`);
+    expect(segmenter.pull()).toBe(head);
+    expect(segmenter.pull()).toBe(tail);
+    expect(segmenter.pull(true)).toBeNull();
+    expect(segmenter.working()).toBe(0);
+
+    const across = new SpeechSegmenter();
+    across.append(head);
+    expect(across.pull()).toBe(head);
+    across.append("\n");
+    expect(across.pull()).toBeNull();
+    across.append("\n");
+    expect(across.pull()).toBeNull();
+    across.append(".\n");
+    expect(across.pull()).toBeNull();
+    across.append(tail);
+    expect(across.pull()).toBe(tail);
+    expect(across.pull(true)).toBeNull();
+    expect(across.working()).toBe(0);
+
+    const edges = new SpeechSegmenter();
+    edges.append(`...\n\n${head}\n,\n${tail}\n.\n`);
+    expect([edges.pull(), edges.pull(), edges.pull(true)]).toEqual([head, tail, null]);
+    expect(edges.working()).toBe(0);
+
+    const only = new SpeechSegmenter();
+    only.append(".\n...\n,");
+    expect(only.pull()).toBeNull();
+    expect(only.pull(true)).toBeNull();
+    expect(only.working()).toBe(0);
+
+    const ellipsis = new SpeechSegmenter();
+    ellipsis.append("The valley is quiet today... The road past the ridge is clear.");
+    expect(ellipsis.pull()).toBe("The valley is quiet today...");
+    expect(ellipsis.pull()).toBe("The road past the ridge is clear.");
+
+    const wrapped = new SpeechSegmenter();
+    wrapped.append("The valley is quiet today\nThe road past the ridge is clear.");
+    expect(wrapped.pull()).toBe(head);
+    expect(wrapped.pull()).toBe(tail);
+
+    const arabic = "القاهرة هادئة اليوم.";
+    const numbered = "القيمة 42 تكفي.";
+    const multilingual = new SpeechSegmenter();
+    multilingual.append(`${arabic}\n\n${numbered}`);
+    expect(multilingual.pull()).toBe(arabic);
+    expect(multilingual.pull()).toBe(numbered);
+
+    const shorts = new SpeechSegmenter();
+    const joined = "Yes. No. The road past the ridge is clear today and tonight.";
+    shorts.append("Yes.\n\nNo.\n\nThe road past the ridge is clear today and tonight.");
+    expect(shorts.holdingOpening()).toBe(false);
+    expect(shorts.pull()).toBe(joined);
+    expect(shorts.pull(true)).toBeNull();
+  });
+
   it("speaks the whole reply past the old character and segment caps", () => {
     const sentence = "This sentence is long enough to be spoken on its own today.";
     const parts = Array.from({ length: 120 }, (_, index) => `${sentence.slice(0, -1)} ${index}.`);
