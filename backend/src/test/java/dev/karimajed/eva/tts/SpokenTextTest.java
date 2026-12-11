@@ -48,4 +48,24 @@ class SpokenTextTest {
         assertEquals(true, String.join(" ", segments).contains("Sentence number 0"));
         assertEquals(true, String.join(" ", segments).contains("Sentence number 89"));
     }
+
+    @Test
+    void dropsPunctuationOnlySegmentsAndDoesNotRepeatAParagraphBreak() {
+        String paragraph = SpokenText.normalize("The valley is quiet today.\n\nThe road past the ridge is clear.");
+        assertEquals("The valley is quiet today. The road past the ridge is clear.", paragraph);
+        assertFalse(paragraph.contains(".."));
+        assertEquals(paragraph, SpokenText.normalize("The valley is quiet today\nThe road past the ridge is clear."));
+        var segments = SpokenText.segments("The valley is quiet today and the light stays soft.\n.\n...\n,\nThe road past the ridge is clear before evening.");
+        assertEquals(java.util.List.of(
+                "The valley is quiet today and the light stays soft.",
+                "The road past the ridge is clear before evening."), segments);
+        assertTrue(segments.stream().allMatch(SpokenText::speakable));
+        assertEquals(java.util.List.of(), SpokenText.segments("...\n.\n,"));
+        assertEquals(
+                java.util.List.of("\u0627\u0644\u0642\u0627\u0647\u0631\u0629 \u0647\u0627\u062f\u0626\u0629 \u0627\u0644\u064a\u0648\u0645. \u0627\u0644\u0642\u064a\u0645\u0629 42 \u062a\u0643\u0641\u064a."),
+                SpokenText.segments("\u0627\u0644\u0642\u0627\u0647\u0631\u0629 \u0647\u0627\u062f\u0626\u0629 \u0627\u0644\u064a\u0648\u0645.\n\n\u0627\u0644\u0642\u064a\u0645\u0629 42 \u062a\u0643\u0641\u064a."));
+        assertEquals(
+                "The valley is quiet today... The road past the ridge is clear.",
+                SpokenText.normalize("The valley is quiet today... The road past the ridge is clear."));
+    }
 }

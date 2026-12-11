@@ -1,4 +1,4 @@
-import { segmentsOfSpoken, spokenText, stableSpokenSegments } from "./spoken-text";
+import { firstClausePrefix, hasSpeakableContent, segmentsOfSpoken, spokenText, stableSpokenSegments } from "./spoken-text";
 
 /**
  * Working copy of text that is not yet spoken.
@@ -24,6 +24,7 @@ export const OPENING_HOLD_MS = 700;
  * Turns a growing assistant reply into ordered speech segments.
  * Incomplete markdown and links stay buffered.
  * A normal finished sentence is available immediately.
+ * The first segment may instead end at a confirmed clause once it is long enough.
  * A very short opening sentence waits for the next sentence, releaseOpening, or a flush.
  */
 export interface SpeechSegment {
@@ -96,33 +97,46 @@ export class SpeechSegmenter {
     for (let guard = 0; guard < 8 && this.absorb(flush); guard += 1) {
       // A huge fence, think block, or link was dropped from the working text.
     }
-    const view = this.view(flush);
-    if (!view) {
-      return null;
+    for (let guard = 0; guard < 32; guard += 1) {
+      this.skipSilent(flush);
+      const view = this.view(flush);
+      if (!view) {
+        return null;
+      }
+      const next = this.preview(view.spoken, flush);
+      if (!next) {
+        return null;
+      }
+      const before = this.cursorMark();
+      const cut = cutForClaim(this.held, this.source, this.readAt, view.limit, next.text);
+      if (!cut) {
+        return null;
+      }
+      this.held = cut.held;
+      this.readAt = cut.readAt;
+      this.compact();
+      this.consumeNewlineRun();
+      if (!hasSpeakableContent(next.text)) {
+        if (this.cursorMark() === before) {
+          return null;
+        }
+        continue;
+      }
+      const id = this.nextId;
+      this.nextId += 1;
+      const start = this.spokenAt + next.start;
+      const end = this.spokenAt + next.end;
+      this.spokenAt = end + 1;
+      return { id, text: next.text, start, end };
     }
-    const next = this.preview(view.spoken, flush);
-    if (!next) {
-      return null;
-    }
-    const cut = cutForClaim(this.held, this.source, this.readAt, view.limit, next.text);
-    if (!cut) {
-      return null;
-    }
-    this.held = cut.held;
-    this.readAt = cut.readAt;
-    this.compact();
-    const id = this.nextId;
-    this.nextId += 1;
-    const start = this.spokenAt + next.start;
-    const end = this.spokenAt + next.end;
-    this.spokenAt = end + 1;
-    return { id, text: next.text, start, end };
+    return null;
   }
 
   ready(flush = false): boolean {
     for (let guard = 0; guard < 8 && this.absorb(flush); guard += 1) {
       // Same skip as claim, so a following sentence is visible to the caller.
     }
+    this.skipSilent(flush);
     const view = this.view(flush);
     return view !== null && this.preview(view.spoken, flush) !== null;
   }
@@ -169,6 +183,51 @@ export class SpeechSegmenter {
     }
     this.source = this.source.slice(this.readAt);
     this.readAt = 0;
+  }
+
+  /** Drop newlines and punctuation-only text that normalization will not speak. */
+  private skipSilent(flush: boolean): void {
+    for (let guard = 0; guard < 8; guard += 1) {
+      const start = this.readAt;
+      if (this.held.length === 0 && start >= this.source.length) {
+        return;
+      }
+      const end = Math.min(this.source.length, start + SPEECH_WORK_LIMIT);
+      const raw = this.held + this.source.slice(start, end);
+      const limit = flush ? raw.length : closedEnd(raw);
+      if (limit === 0 || spokenText(raw.slice(0, limit)).length > 0) {
+        return;
+      }
+      this.advanceRaw(limit);
+    }
+  }
+
+  /** A finished sentence takes the newline run already in the buffer with it. */
+  private consumeNewlineRun(): void {
+    while (this.held.startsWith("\n")) {
+      this.held = this.held.slice(1);
+    }
+    while (this.readAt < this.source.length && this.source[this.readAt] === "\n") {
+      this.readAt += 1;
+    }
+    this.compact();
+  }
+
+  private advanceRaw(consume: number): void {
+    if (consume <= 0) {
+      return;
+    }
+    if (consume <= this.held.length) {
+      this.held = this.held.slice(consume);
+      return;
+    }
+    this.readAt += consume - this.held.length;
+    this.held = "";
+    this.compact();
+  }
+
+  private cursorMark(): string {
+    return `${this.readAt}:${this.held.length}:${this.source.length}`;
   }
 
   /** Drop a construct whose body is outside the working window. Returns true when the cursor moved. */
@@ -223,6 +282,14 @@ export class SpeechSegmenter {
     }
     if (opening) {
       return opening;
+    }
+    if (this.nextId === 1) {
+      const trimmed = spoken.trimStart();
+      const clause = firstClausePrefix(trimmed);
+      if (clause && trimmed.startsWith(clause)) {
+        const lead = spoken.length - trimmed.length;
+        return { text: clause, start: lead, end: lead + clause.length };
+      }
     }
     const planned = flush ? segmentsOfSpoken(spoken) : stableSpokenSegments(spoken);
     const text = planned.find((part) => part.length > 0);

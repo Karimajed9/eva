@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { speakableSegments } from "./spoken-text";
+import { FIRST_CLAUSE_CHARS } from "./spoken-text";
 import { OPENING_SHORT_CHARS, SPEECH_WORK_LIMIT, SpeechSegmenter } from "./speech-segmenter";
 
 const first = "The weather today is bright and clear across the whole valley.";
@@ -200,6 +201,176 @@ describe("incremental speech segments", () => {
     const next = segmenter.claim();
     expect(next?.id).toBe(2);
     expect(next?.text).toBe("The river stays quiet until evening now.");
+  });
+
+  it("speaks the first clause once it is confirmed and keeps the remainder", () => {
+    const clause = "This opening clause is already long enough to speak on its own today without rushing,";
+    expect(clause.length).toBeGreaterThanOrEqual(FIRST_CLAUSE_CHARS);
+    const segmenter = new SpeechSegmenter();
+    segmenter.append(clause);
+    expect(segmenter.pull()).toBeNull();
+    segmenter.append(" and the rest of the thought continues");
+    expect(segmenter.pull()).toBe(clause);
+    expect(segmenter.pull()).toBeNull();
+    expect(segmenter.pull(true)).toBe("and the rest of the thought continues");
+    expect(segmenter.pull(true)).toBeNull();
+  });
+
+  it("accepts a semicolon or a colon as the first clause boundary", () => {
+    const stem = "This opening clause is already long enough to speak on its own today without rushing";
+    expect(stem.length).toBeGreaterThanOrEqual(FIRST_CLAUSE_CHARS);
+    for (const mark of [";", ":"] as const) {
+      const segmenter = new SpeechSegmenter();
+      segmenter.append(`${stem}${mark} the rest of the sentence follows.`);
+      expect(segmenter.pull()).toBe(`${stem}${mark}`);
+      expect(segmenter.pull()).toBe("the rest of the sentence follows.");
+    }
+  });
+
+  it("keeps a comma that arrives before the minimum clause length", () => {
+    const sentence = "Short, then the rest of this sentence has no later clause and ends at the period.";
+    const comma = sentence.indexOf(",");
+    expect(comma).toBeGreaterThan(0);
+    expect(comma).toBeLessThan(FIRST_CLAUSE_CHARS);
+    const segmenter = new SpeechSegmenter();
+    segmenter.append(sentence);
+    expect(segmenter.pull()).toBe(sentence);
+    expect(segmenter.pull()).toBeNull();
+  });
+
+  it("does not invent a clause when the long sentence has none", () => {
+    const sentence = "The weather today is bright and clear and the valley stays quiet while the reply is still being written.";
+    expect(sentence.length).toBeGreaterThan(FIRST_CLAUSE_CHARS);
+    expect(sentence.includes(",")).toBe(false);
+    const segmenter = new SpeechSegmenter();
+    segmenter.append(sentence.slice(0, FIRST_CLAUSE_CHARS));
+    expect(segmenter.pull()).toBeNull();
+    segmenter.append(sentence.slice(FIRST_CLAUSE_CHARS));
+    expect(segmenter.pull()).toBe(sentence);
+  });
+
+  it("speaks a very short remainder after the first clause", () => {
+    const clause = "This opening clause is already long enough to speak on its own today without rushing,";
+    const segmenter = new SpeechSegmenter();
+    segmenter.append(`${clause} ok.`);
+    expect(segmenter.pull()).toBe(clause);
+    expect(segmenter.pull()).toBe("ok.");
+    expect(segmenter.pull()).toBeNull();
+  });
+
+  it("does not split numbers, times, abbreviations, or markdown at a clause mark", () => {
+    const numbers = "The measured total before the separator is long enough to pass the minimum and shows 1,000 units today.";
+    const times = "The measured total before the clock is long enough to pass the minimum and reads 12:30 today.";
+    const abbreviation = "This measured note is already long enough to reach the clause minimum length today e.g., and the detail follows.";
+    const link = "The measured note before the reference is long enough to pass the minimum [docs](https://example.com/a:b) today.";
+    const cases = [numbers, times, abbreviation, link];
+    for (const sentence of cases) {
+      const segmenter = new SpeechSegmenter();
+      segmenter.append(sentence);
+      const spoken = [segmenter.pull(), segmenter.pull(true)].filter((part) => part !== null);
+      expect(spoken).toHaveLength(1);
+      expect(spoken.join(" ")).toBe(speakableSegments(sentence).join(" "));
+      expect(spoken.join(" ")).not.toContain("https://");
+      expect(spoken.join(" ")).not.toMatch(/1,$/);
+      expect(spoken.join(" ")).not.toMatch(/12:$/);
+    }
+    const fence = new SpeechSegmenter();
+    const inside = `\`\`\`\n${"This clause is already long enough to speak, and it stays inside the fence.".repeat(3)}\n`;
+    fence.append(inside);
+    expect(fence.pull()).toBeNull();
+  });
+
+  it("waits when the clause mark is split from the next word", () => {
+    const clause = "This opening clause is already long enough to speak on its own today without rushing,";
+    const segmenter = new SpeechSegmenter();
+    segmenter.append(clause.slice(0, -1));
+    segmenter.append(",");
+    expect(segmenter.pull()).toBeNull();
+    segmenter.append(" ");
+    expect(segmenter.pull()).toBeNull();
+    segmenter.append("then the sentence finishes later.");
+    expect(segmenter.pull()).toBe(clause);
+    expect(segmenter.pull()).toBe("then the sentence finishes later.");
+  });
+
+  it("flushes the remainder when generation ends on the clause", () => {
+    const clause = "This opening clause is already long enough to speak on its own today without rushing,";
+    const segmenter = new SpeechSegmenter();
+    segmenter.append(`${clause} done`);
+    expect(segmenter.pull()).toBe(clause);
+    expect(segmenter.pull(true)).toBe("done");
+    expect(segmenter.working()).toBe(0);
+  });
+
+  it("clause-splits only the first segment when the same sentence is repeated", () => {
+    const clause = "This opening clause is already long enough to speak on its own today without rushing,";
+    const sentence = `${clause} and then it ends.`;
+    const segmenter = new SpeechSegmenter();
+    segmenter.append(`${sentence} ${sentence}`);
+    expect(segmenter.pull()).toBe(clause);
+    expect(segmenter.pull()).toBe("and then it ends.");
+    expect(segmenter.pull()).toBe(sentence);
+    expect(segmenter.pull()).toBeNull();
+  });
+
+  it("does not speak a blank line or a punctuation-only line", () => {
+    const head = "The valley is quiet today.";
+    const tail = "The road past the ridge is clear.";
+    const segmenter = new SpeechSegmenter();
+    segmenter.append(`${head}\n\n.\n...\n,\n${tail}`);
+    expect(segmenter.pull()).toBe(head);
+    expect(segmenter.pull()).toBe(tail);
+    expect(segmenter.pull(true)).toBeNull();
+    expect(segmenter.working()).toBe(0);
+
+    const across = new SpeechSegmenter();
+    across.append(head);
+    expect(across.pull()).toBe(head);
+    across.append("\n");
+    expect(across.pull()).toBeNull();
+    across.append("\n");
+    expect(across.pull()).toBeNull();
+    across.append(".\n");
+    expect(across.pull()).toBeNull();
+    across.append(tail);
+    expect(across.pull()).toBe(tail);
+    expect(across.pull(true)).toBeNull();
+    expect(across.working()).toBe(0);
+
+    const edges = new SpeechSegmenter();
+    edges.append(`...\n\n${head}\n,\n${tail}\n.\n`);
+    expect([edges.pull(), edges.pull(), edges.pull(true)]).toEqual([head, tail, null]);
+    expect(edges.working()).toBe(0);
+
+    const only = new SpeechSegmenter();
+    only.append(".\n...\n,");
+    expect(only.pull()).toBeNull();
+    expect(only.pull(true)).toBeNull();
+    expect(only.working()).toBe(0);
+
+    const ellipsis = new SpeechSegmenter();
+    ellipsis.append("The valley is quiet today... The road past the ridge is clear.");
+    expect(ellipsis.pull()).toBe("The valley is quiet today...");
+    expect(ellipsis.pull()).toBe("The road past the ridge is clear.");
+
+    const wrapped = new SpeechSegmenter();
+    wrapped.append("The valley is quiet today\nThe road past the ridge is clear.");
+    expect(wrapped.pull()).toBe(head);
+    expect(wrapped.pull()).toBe(tail);
+
+    const arabic = "القاهرة هادئة اليوم.";
+    const numbered = "القيمة 42 تكفي.";
+    const multilingual = new SpeechSegmenter();
+    multilingual.append(`${arabic}\n\n${numbered}`);
+    expect(multilingual.pull()).toBe(arabic);
+    expect(multilingual.pull()).toBe(numbered);
+
+    const shorts = new SpeechSegmenter();
+    const joined = "Yes. No. The road past the ridge is clear today and tonight.";
+    shorts.append("Yes.\n\nNo.\n\nThe road past the ridge is clear today and tonight.");
+    expect(shorts.holdingOpening()).toBe(false);
+    expect(shorts.pull()).toBe(joined);
+    expect(shorts.pull(true)).toBeNull();
   });
 
   it("speaks the whole reply past the old character and segment caps", () => {

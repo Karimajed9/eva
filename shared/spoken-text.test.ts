@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_SEGMENT_CHARS, speakableSegments, spokenText } from "./spoken-text";
+import { MAX_SEGMENT_CHARS, hasSpeakableContent, speakableSegments, spokenText } from "./spoken-text";
 
 describe("spoken text", () => {
   it("removes markdown, code, and long urls without keeping the original markers", () => {
@@ -51,5 +51,29 @@ describe("spoken text", () => {
     const long = speakableSegments(Array.from({ length: 24 }, (_, index) => `${"word ".repeat(40)}${index}.`).join(" "));
     expect(long.length).toBeGreaterThan(16);
     expect(long.every((part) => part.length <= MAX_SEGMENT_CHARS)).toBe(true);
+  });
+
+  it("keeps one sentence break across a paragraph and drops punctuation-only lines", () => {
+    const paragraph = spokenText("The valley is quiet today.\n\nThe road past the ridge is clear.");
+    expect(paragraph).toBe("The valley is quiet today. The road past the ridge is clear.");
+    expect(paragraph).not.toContain("..");
+    const indented = spokenText("The valley is quiet today.\n\n\nThe road past the ridge is clear.");
+    expect(indented).toBe(paragraph);
+    const markdown = spokenText("# Note\n\nThe valley is quiet today.\n\n- The road past the ridge is clear.");
+    expect(markdown).toBe("Note. The valley is quiet today. The road past the ridge is clear.");
+    const wrapped = spokenText("The valley is quiet today\nThe road past the ridge is clear.");
+    expect(wrapped).toBe("The valley is quiet today. The road past the ridge is clear.");
+    const dotted = spokenText("The valley is quiet today.\n.\n...\n,\nThe road past the ridge is clear.");
+    expect(dotted).toBe("The valley is quiet today. The road past the ridge is clear.");
+    const inline = spokenText("The valley is quiet today... The road past the ridge is clear.");
+    expect(inline).toBe("The valley is quiet today... The road past the ridge is clear.");
+    expect(spokenText("...\n.\n,")).toBe("");
+    expect(hasSpeakableContent("القاهرة")).toBe(true);
+    expect(hasSpeakableContent("42")).toBe(true);
+    expect(hasSpeakableContent("...")).toBe(false);
+    const segments = speakableSegments("القاهرة هادئة اليوم.\n\nالقيمة 42 تكفي.");
+    expect(segments).toEqual(["القاهرة هادئة اليوم. القيمة 42 تكفي."]);
+    expect(segments.every(hasSpeakableContent)).toBe(true);
+    expect(speakableSegments(".\n...\n,")).toEqual([]);
   });
 });
